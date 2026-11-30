@@ -6,6 +6,19 @@ Waveshare **RoArm-M3**의 ESP32 제어 보드에서 동작하는 독립적인 **
 
 제조사 펌웨어 대신 직접 작성한 코드로 **6개 관절(7개 물리 서보)의 피드백 수집, 동기 출력, 제어 주기 및 오류 대응**을 관리하는 것이 목적입니다. 최종적으로는 Physical AI 시스템에서 로봇팔의 저수준 제어 인터페이스로 사용합니다.
 
+## Current supervised bench status (2026-12-01)
+
+**Current firmware command reference:** [docs/CURRENT_FIRMWARE_COMMANDS.md](docs/CURRENT_FIRMWARE_COMMANDS.md). The historical development sections below remain for traceability and may describe older gates or unverified stages.
+
+- User-observed ARM, vendor PARK and FULL HOME final status `ARMED / HOME / COMPLETED` (single-run confirmation).
+- Explicit `T231` ERROR recovery read-only double INIT scan and routing to BOOT_RECOVERY tested on real servos. Torque is never changed by that recovery request.
+- PARK settling check updated from ±10 to ±15 raw counts; repeatability still pending GUI validation.
+- Current POSITION build deliberately keeps `initialization_complete=false`, `calibration_valid=false`, `move_allowed=false`; ordinary T102/T1041 MOVE remains blocked.
+- Default console: JSON replies remain enabled, routine INFO/WARN/DEBUG suppressed, ERROR logs retained; periodic position and performance logging disabled. Use `T211`/`T221`/`T229` from the future GUI.
+- Known preview mismatch: `T214` still reports ID14=3071, physical PARK uses ID14=3024. See current command reference.
+
+**GUI tests deferred:** repeated Parking/Homing, negative ERROR recovery branches, and MOVE/calibration safety validation. These have not yet passed.
+
 ## Target
 
 - **Robot arm:** Waveshare RoArm-M3

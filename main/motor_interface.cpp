@@ -266,10 +266,14 @@ bool MotorInterface::PreviewPositionArm(MotorCommandFrame& hold)
             const MotorFeedback& fb = feedback.data.motors[i];
             const int64_t age_us = now_us - fb.timestamp_us;
             if (!fb.valid || age_us < 0 || age_us > FEEDBACK_TIMEOUT_US)
-                ESP_LOGW(TAG, "ARM preview rejected: id=%u valid=%u age_us=%lld",
+            {
+                // One representative stale joint per attempt is enough.
+                ESP_LOGD(TAG, "ARM preview waiting: id=%u valid=%u age_us=%lld",
                          static_cast<unsigned>(motors_[i].GetID()),
                          static_cast<unsigned>(fb.valid),
                          static_cast<long long>(age_us));
+                break;
+            }
         }
         return false;
     }
@@ -684,6 +688,9 @@ void MotorInterface::EnterState(MotorInterfaceState state)
             torque_off_verified_ = false;
             break;
         case MotorInterfaceState::DISARMED:
+            arm_preview_pending_ = false;
+            arm_preview_deadline_us_ = 0;
+            arm_preview_last_check_us_ = 0;
             park_stop_pending_ = false;
             hold_command_ = {};
             output_inhibit_ = true;
@@ -951,22 +958,30 @@ void MotorInterface::StateBootRecovery()
 
 void MotorInterface::StateDisarmed()
 {
+    // Only advance ARM preflight when UART has no active transaction.
+    // Continue periodic feedback polling while preflight is pending.
     if (comm_state_ == MotorCommState::IDLE)
     {
         const ServoRequest req = servo_request_.exchange(ServoRequest::NONE);
-        if (req == ServoRequest::ON)
+        if (req == ServoRequest::OFF)
+        {
+            // OFF in DISARMED cancels a pending ARM without writing torque.
+            arm_preview_pending_ = false;
+            ESP_LOGI(TAG, "ARM preview cancelled by OFF request");
+        }
+        else if (req == ServoRequest::ON)
         {
 #if MOTOR_TORQUE_WRITE_ENABLE
 #if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION
-            MotorCommandFrame hold{};
-            if (torque_off_verified_ && PreviewPositionArm(hold))
+            if (torque_off_verified_)
             {
-                hold_command_ = hold;
-                ChangeState(MotorInterfaceState::ARMING);
-                return;
+                arm_preview_pending_ = true;
+                arm_preview_deadline_us_ =
+                    esp_timer_get_time() + ARM_PREVIEW_WAIT_US;
+                arm_preview_last_check_us_ = 0;
             }
-            ESP_LOGW(TAG, "ARM rejected: torque_off_verified=%u or preview failed",
-                     static_cast<unsigned>(torque_off_verified_));
+            else
+                ESP_LOGW(TAG, "ARM rejected: torque OFF not verified");
 #else
             SharedSnapshotFrame<MotorCommandFrame> cmd{};
             SharedSnapshotFrame<MotorFeedbackFrame> fb{};
@@ -984,6 +999,37 @@ void MotorInterface::StateDisarmed()
             ESP_LOGW(TAG, "ARM rejected: MOTOR_TORQUE_WRITE_ENABLE=0");
 #endif
         }
+
+#if MOTOR_TORQUE_WRITE_ENABLE && MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION
+        if (arm_preview_pending_)
+        {
+            const int64_t now = esp_timer_get_time();
+            if (!torque_off_verified_)
+            {
+                ESP_LOGW(TAG, "ARM rejected: torque OFF verification lost");
+                arm_preview_pending_ = false;
+            }
+            else if (now >= arm_preview_deadline_us_)
+            {
+                ESP_LOGW(TAG, "ARM rejected: no fresh stationary pose within %lld us",
+                         static_cast<long long>(ARM_PREVIEW_WAIT_US));
+                arm_preview_pending_ = false;
+            }
+            else if (arm_preview_last_check_us_ == 0 ||
+                     now - arm_preview_last_check_us_ >= ARM_PREVIEW_RECHECK_US)
+            {
+                arm_preview_last_check_us_ = now;
+                MotorCommandFrame hold{};
+                if (PreviewPositionArm(hold))
+                {
+                    arm_preview_pending_ = false;
+                    hold_command_ = hold;
+                    ChangeState(MotorInterfaceState::ARMING);
+                    return;
+                }
+            }
+        }
+#endif
     }
     UpdateCommunicationError();
     ProcessCommunicationFSM();

@@ -49,6 +49,16 @@ void MotorInterface::RequestServoOff() { servo_request_.store(ServoRequest::OFF)
 void MotorInterface::RequestServoPark() { servo_request_.store(ServoRequest::PARK); }
 void MotorInterface::RequestServoHome() { servo_request_.store(ServoRequest::HOME); }
 
+bool MotorInterface::RequestErrorRecovery()
+{
+    // A recovery is only a diagnostic rescan; it does not release torque.
+    if (GetState() != MotorInterfaceState::ERROR)
+        return false;
+    ServoRequest expected = ServoRequest::NONE;
+    return servo_request_.compare_exchange_strong(
+        expected, ServoRequest::ERROR_RECOVERY);
+}
+
 bool MotorInterface::RequestServoHomeScoped(HomeScope scope)
 {
 #if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION && MOTOR_HOME_EXECUTION_ENABLE && MOTOR_TORQUE_WRITE_ENABLE && MOTOR_POSITION_OUTPUT_ENABLE
@@ -642,6 +652,8 @@ void MotorInterface::EnterState(MotorInterfaceState state)
     switch (state)
     {
         case MotorInterfaceState::INIT:
+            // No stale command may survive a diagnostic recovery scan.
+            servo_request_.store(ServoRequest::NONE);
             init_state_ = MotorInitState::START;
             init_motor_index_ = 0;
             init_scan_pass_ = 0;
@@ -1978,8 +1990,36 @@ void MotorInterface::StateFaultHold()
 
 void MotorInterface::StateError()
 {
-    // TX inhibit does not guarantee actual motors are torque OFF.
+    // Output inhibition is NOT a physical torque-off guarantee.
     output_inhibit_ = true;
+    if (servo_request_.exchange(ServoRequest::NONE) !=
+        ServoRequest::ERROR_RECOVERY)
+        return;
+
+    // Parameter transactions may have partially written hardware registers.
+    // Do not launch an overlapping read-only scan while one is in flight.
+    if (parameter_fsm_.GetResult() == ST3215ParameterFSM::Result::BUSY)
+    {
+        ESP_LOGE(TAG, "ERROR recovery blocked: parameter transaction busy; reboot required");
+        return;
+    }
+
+    // No goal, torque or EEPROM writes: let the ordinary INIT double scan
+    // decide whether torque is still ON (BOOT_RECOVERY) or fully OFF (READY).
+    if (uart_flush_input(uart_num_) != ESP_OK)
+    {
+        ESP_LOGE(TAG, "ERROR recovery blocked: UART RX flush failed");
+        return;
+    }
+    ResetReceive();
+    ChangeCommState(MotorCommState::IDLE);
+    current_motor_index_ = 0;
+    comm_error_count_ = 0;
+    first_error_us_ = 0;
+    last_error_us_ = 0;
+    boot_recheck_mode_after_off_ = false;
+    ESP_LOGW(TAG, "ERROR recovery requested: read-only INIT scan, torque unchanged");
+    ChangeState(MotorInterfaceState::INIT);
 }
 
 void MotorInterface::ProcessCommunicationFSM()

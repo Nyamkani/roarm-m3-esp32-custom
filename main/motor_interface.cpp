@@ -241,40 +241,61 @@ bool MotorInterface::PreparePositionHold(MotorCommandFrame& hold)
 
 bool MotorInterface::PreviewPositionArm(MotorCommandFrame& hold)
 {
-    // This preview neither changes command snapshots nor writes to servos.
-    if (!PreparePositionHold(hold))
+    // Preview is read-only: capture the hold position from ONE fresh
+    // feedback snapshot, rather than comparing two asynchronously sampled
+    // frames with an arbitrary 4-count drift limit.
+    hold = {};
+#if MOTOR_CONTROL_MODE != MOTOR_CONTROL_POSITION
+    return false;
+#else
+    if (GetState() != MotorInterfaceState::DISARMED)
         return false;
 
-#if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION
     SharedSnapshotFrame<MotorFeedbackFrame> feedback{};
-    if (!GetFeedbackFrame(feedback) ||
-        !ValidateFeedback(feedback.data, esp_timer_get_time()))
+    if (!GetFeedbackFrame(feedback))
     {
-        hold = {};
+        ESP_LOGW(TAG, "ARM preview rejected: feedback snapshot unavailable");
         return false;
     }
 
-    // Do not preview ARM while any joint is visibly moving. This is only
-    // a conservative diagnostic gate, not the final torque-on preflight.
+    const int64_t now_us = esp_timer_get_time();
+    if (!ValidateFeedback(feedback.data, now_us))
+    {
+        for (size_t i = 0; i < MOTOR_COUNT; ++i)
+        {
+            const MotorFeedback& fb = feedback.data.motors[i];
+            const int64_t age_us = now_us - fb.timestamp_us;
+            if (!fb.valid || age_us < 0 || age_us > FEEDBACK_TIMEOUT_US)
+                ESP_LOGW(TAG, "ARM preview rejected: id=%u valid=%u age_us=%lld",
+                         static_cast<unsigned>(motors_[i].GetID()),
+                         static_cast<unsigned>(fb.valid),
+                         static_cast<long long>(age_us));
+        }
+        return false;
+    }
+
+    // Keep the original velocity limit. Goal, present-position and torque
+    // READ verification remain mandatory before ARM completes.
     constexpr int32_t kMaxAbsSpeed = 50;
-    constexpr int32_t kMaxPositionDrift = 4;
     for (size_t i = 0; i < MOTOR_COUNT; ++i)
     {
-        const int32_t velocity = feedback.data.motors[i].velocity;
         const int32_t position = feedback.data.motors[i].position;
-        const int32_t captured = hold.motors[i].target_position;
-        if (velocity < -kMaxAbsSpeed || velocity > kMaxAbsSpeed ||
-            position - captured < -kMaxPositionDrift ||
-            position - captured > kMaxPositionDrift)
+        const int32_t velocity = feedback.data.motors[i].velocity;
+        if (position < 0 || position > 4095 ||
+            velocity < -kMaxAbsSpeed || velocity > kMaxAbsSpeed)
         {
-            hold = {};
+            ESP_LOGW(TAG, "ARM preview rejected: id=%u pos=%ld vel=%ld",
+                     static_cast<unsigned>(motors_[i].GetID()),
+                     static_cast<long>(position),
+                     static_cast<long>(velocity));
             return false;
         }
+
+        hold.motors[i].target_position = static_cast<int16_t>(position);
+        hold.motors[i].target_velocity = 0;
+        hold.motors[i].output = 0;
     }
     return true;
-#else
-    hold = {};
-    return false;
 #endif
 }
 
@@ -944,7 +965,8 @@ void MotorInterface::StateDisarmed()
                 ChangeState(MotorInterfaceState::ARMING);
                 return;
             }
-            ESP_LOGW(TAG, "ARM rejected: current pose invalid or moving");
+            ESP_LOGW(TAG, "ARM rejected: torque_off_verified=%u or preview failed",
+                     static_cast<unsigned>(torque_off_verified_));
 #else
             SharedSnapshotFrame<MotorCommandFrame> cmd{};
             SharedSnapshotFrame<MotorFeedbackFrame> fb{};

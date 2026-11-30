@@ -201,6 +201,8 @@ public:
     void RequestServoOff();
     void RequestServoPark();
     void RequestServoHome();
+    // ERROR-only supervised recovery request. Never writes servo torque.
+    bool RequestErrorRecovery();
     // One-stage physical HOME and full HOME require separate explicit scope.
     enum class HomeScope : uint8_t { BASE_ONLY, FULL };
     bool RequestServoHomeScoped(HomeScope scope);
@@ -368,7 +370,8 @@ private:
     const arm_calibration::CalibrationData calibration_data_{};
     enum class ServoRequest : uint8_t {
         NONE, ON, OFF, PARK, HOME, HOME_HOLD_ABORT,
-        HOLD_TEST, FAULT_HOLD_TEST, FAULT_HOLD_RESUME
+        HOLD_TEST, FAULT_HOLD_TEST, FAULT_HOLD_RESUME,
+        ERROR_RECOVERY
     };
     std::atomic<FaultHoldStatus> fault_hold_status_{FaultHoldStatus::IDLE};
     SharedSnapshot<MotorCommandFrame> fault_hold_target_snapshot_{};

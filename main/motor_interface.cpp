@@ -2758,7 +2758,7 @@ void MotorInterface::CommComplete()
             if (PARK_GOALS[i] < 0 || !IsParkStageServo(i)) continue;
             const int32_t diff = PARK_GOALS[i] - cycle_feedback_.motors[i].position;
             const int32_t vel = cycle_feedback_.motors[i].velocity;
-            if (diff < -10 || diff > 10 || vel < -50 || vel > 50)
+            if (diff < -15 || diff > 15 || vel < -50 || vel > 50)
             {
                 stable = false;
                 break;

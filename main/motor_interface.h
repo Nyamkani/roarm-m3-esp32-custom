@@ -427,6 +427,13 @@ private:
     size_t arm_index_ = 0;
     bool arm_busy_ = false;
     bool arm_stop_pending_ = false;
+    // DISARMED ARM preflight retries only while fresh feedback is available.
+    // No torque or goal writes occur during the bounded wait.
+    bool arm_preview_pending_ = false;
+    int64_t arm_preview_deadline_us_ = 0;
+    int64_t arm_preview_last_check_us_ = 0;
+    static constexpr int64_t ARM_PREVIEW_WAIT_US = 500000;
+    static constexpr int64_t ARM_PREVIEW_RECHECK_US = 20000;
     int64_t arm_start_us_ = 0;
     static constexpr int64_t ARM_TIMEOUT_US = 5000000;
     MotorCommandFrame hold_command_{};

@@ -258,25 +258,15 @@ bool MotorInterface::PreviewPositionArm(MotorCommandFrame& hold)
         return false;
     }
 
+    // Shared bounded entry validation (ARM/PARK/HOME).
+    MotorFeedbackFrame preflight_frame{};
     const int64_t now_us = esp_timer_get_time();
-    if (!ValidateFeedback(feedback.data, now_us))
-    {
-        for (size_t i = 0; i < MOTOR_COUNT; ++i)
-        {
-            const MotorFeedback& fb = feedback.data.motors[i];
-            const int64_t age_us = now_us - fb.timestamp_us;
-            if (!fb.valid || age_us < 0 || age_us > FEEDBACK_TIMEOUT_US)
-            {
-                // One representative stale joint per attempt is enough.
-                ESP_LOGD(TAG, "ARM preview waiting: id=%u valid=%u age_us=%lld",
-                         static_cast<unsigned>(motors_[i].GetID()),
-                         static_cast<unsigned>(fb.valid),
-                         static_cast<long long>(age_us));
-                break;
-            }
-        }
+    const int64_t deadline = arm_preview_pending_ ?
+        arm_preview_deadline_us_ : now_us + PREFLIGHT_WAIT_US;
+    if (CheckEntryFeedback(preflight_frame, deadline, "ARM") !=
+        PreflightResult::READY)
         return false;
-    }
+    feedback.data = preflight_frame;
 
     // Keep the original velocity limit. Goal, present-position and torque
     // READ verification remain mandatory before ARM completes.
@@ -740,6 +730,7 @@ void MotorInterface::EnterState(MotorInterfaceState state)
             output_inhibit_ = true;
             park_phase_ = ParkPhase::RELEASE_SHOULDER;
             park_start_us_ = esp_timer_get_time();
+            park_preflight_deadline_us_ = park_start_us_ + PREFLIGHT_WAIT_US;
             park_stable_count_ = 0;
             park_stage_ = 0;
             park_busy_ = false;
@@ -762,6 +753,7 @@ void MotorInterface::EnterState(MotorInterfaceState state)
             home_stable_count_ = 0;
             home_shoulder_goal_ = 0;
             home_start_us_ = esp_timer_get_time();
+            home_preflight_deadline_us_ = home_start_us_ + PREFLIGHT_WAIT_US;
             home_shoulder_settle_us_ = 0;
             home_last_goal_us_ = 0;
             home_watchdog_phase_ = HomePhase::PREPARE;
@@ -1341,17 +1333,26 @@ void MotorInterface::StateParking()
         // agrees before releasing torque from driven motor ID13.
         if (!park_command_initialized_)
         {
-            SharedSnapshotFrame<MotorFeedbackFrame> feedback{};
-            if (!feedback_snapshot_.Read(feedback) ||
-                !ValidateFeedback(feedback.data, esp_timer_get_time()))
+            MotorFeedbackFrame preflight{};
+            const auto result = CheckEntryFeedback(
+                preflight, park_preflight_deadline_us_, "PARK");
+            if (result == PreflightResult::WAITING)
             {
-                ESP_LOGE(TAG, "Park aborted: feedback invalid");
+                // Keep the serial feedback pump running, without any servo write
+                // or ID13 torque change until a fresh complete frame is available.
+                UpdateCommunicationError();
+                ProcessCommunicationFSM();
+                return;
+            }
+            if (result != PreflightResult::READY)
+            {
+                ESP_LOGE(TAG, "Park aborted: entry preflight failed");
                 EnterError();
                 return;
             }
             const int32_t shoulder_sum =
-                static_cast<int32_t>(feedback.data.motors[1].position) +
-                static_cast<int32_t>(feedback.data.motors[2].position);
+                static_cast<int32_t>(preflight.motors[1].position) +
+                static_cast<int32_t>(preflight.motors[2].position);
             if (std::abs(shoulder_sum - 4094) >
                 PARK_SHOULDER_COUPLING_TOLERANCE)
             {
@@ -1361,7 +1362,7 @@ void MotorInterface::StateParking()
             }
             for (size_t i = 0; i < MOTOR_COUNT; ++i)
                 park_command_.motors[i].target_position =
-                    feedback.data.motors[i].position;
+                    preflight.motors[i].position;
             park_command_initialized_ = true;
         }
         if (PollParkShoulder(false))
@@ -1676,15 +1677,24 @@ void MotorInterface::StateHoming()
 
     if (home_phase_ == HomePhase::PREPARE)
     {
-        SharedSnapshotFrame<MotorFeedbackFrame> snapshot{};
-        if (!feedback_snapshot_.Read(snapshot) ||
-            !ValidateFeedback(snapshot.data, esp_timer_get_time()))
+        MotorFeedbackFrame preflight{};
+        const auto result = CheckEntryFeedback(
+            preflight, home_preflight_deadline_us_, "HOME");
+        if (result == PreflightResult::WAITING)
+        {
+            // Only PREPARE may wait for a fresh frame; subsequent HOME
+            // phases retain their existing strict fault behavior.
+            UpdateCommunicationError();
+            ProcessCommunicationFSM();
+            return;
+        }
+        if (result != PreflightResult::READY)
         { EnterError(); return; }
         int32_t shoulder_sum = 0;
         for (size_t i = 0; i < MOTOR_COUNT; ++i)
         {
-            const int32_t pos = snapshot.data.motors[i].position;
-            const int32_t vel = snapshot.data.motors[i].velocity;
+            const int32_t pos = preflight.motors[i].position;
+            const int32_t vel = preflight.motors[i].velocity;
             if (!home_safety::CheckRawJointLimit(i, pos) || std::abs(vel) > 50 ||
                 (HOME_GOALS[i] >= 0 &&
                  !home_safety::CheckRawJointLimit(i, HOME_GOALS[i])))
@@ -1702,7 +1712,7 @@ void MotorInterface::StateHoming()
             {
                 const int32_t expected = i == 2 ?
                     HOME_PARK_ID13_RAW : PARK_GOALS[i];
-                const int32_t actual = snapshot.data.motors[i].position;
+                const int32_t actual = preflight.motors[i].position;
                 if (std::abs(actual - expected) > HOME_PARK_START_TOLERANCE)
                 {
                     ESP_LOGE(TAG, "FULL HOME blocked: not at PARK id=%u actual=%ld park=%ld",
@@ -3262,6 +3272,59 @@ bool MotorInterface::ValidateCommand(
     const int64_t age_us = now_us - frame.timestamp_us;
 
     return age_us >= 0 && age_us <= COMMAND_TIMEOUT_US;
+}
+
+MotorInterface::PreflightResult MotorInterface::CheckEntryFeedback(
+    MotorFeedbackFrame& out, int64_t deadline_us, const char* operation)
+{
+    out = {};
+    const int64_t now_us = esp_timer_get_time();
+    SharedSnapshotFrame<MotorFeedbackFrame> snapshot{};
+    if (!GetFeedbackFrame(snapshot))
+    {
+        if (now_us < deadline_us)
+            return PreflightResult::WAITING;
+        ESP_LOGE(TAG, "%s entry preflight timeout: no feedback snapshot", operation);
+        return PreflightResult::TIMEOUT;
+    }
+
+    // A complete feedback frame may be older than the 30ms per-servo
+    // freshness limit at the instant a command is accepted. Treat only
+    // this entry-time transient as retryable; do not loosen the limit.
+    if (!ValidateFeedback(snapshot.data, now_us))
+    {
+        if (now_us < deadline_us)
+            return PreflightResult::WAITING;
+        for (size_t i = 0; i < MOTOR_COUNT; ++i)
+        {
+            const MotorFeedback& fb = snapshot.data.motors[i];
+            const int64_t age_us = now_us - fb.timestamp_us;
+            if (!fb.valid || age_us < 0 || age_us > FEEDBACK_TIMEOUT_US)
+            {
+                ESP_LOGE(TAG,
+                    "%s entry preflight timeout: id=%u valid=%u age_us=%lld",
+                    operation, static_cast<unsigned>(motors_[i].GetID()),
+                    static_cast<unsigned>(fb.valid),
+                    static_cast<long long>(age_us));
+                break;
+            }
+        }
+        return PreflightResult::TIMEOUT;
+    }
+
+    for (size_t i = 0; i < MOTOR_COUNT; ++i)
+    {
+        if (snapshot.data.motors[i].position < 0 ||
+            snapshot.data.motors[i].position > 4095)
+        {
+            ESP_LOGE(TAG, "%s entry preflight rejected: id=%u pos=%ld",
+                operation, static_cast<unsigned>(motors_[i].GetID()),
+                static_cast<long>(snapshot.data.motors[i].position));
+            return PreflightResult::REJECTED;
+        }
+    }
+    out = snapshot.data;
+    return PreflightResult::READY;
 }
 
 bool MotorInterface::ValidateFeedback(

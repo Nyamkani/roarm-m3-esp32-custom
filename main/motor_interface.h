@@ -447,8 +447,12 @@ private:
     uint8_t park_stage_ = 0; // base/shoulder -> wrist -> roll -> elbow -> gripper
     static constexpr int64_t PARK_TIMEOUT_US = 15000000;
     static constexpr int32_t PARK_STEP_COUNTS = 3;
+    // Elbow (ID14) parking clearance: 3039 - 15 counts, to reduce
+    // gripper contact when torque is released. Validate on hardware.
+    static constexpr int16_t PARK_ELBOW_OFFSET = -15;
     static constexpr int16_t PARK_GOALS[MOTOR_COUNT] =
-        {2047, 1023, -1, 3039, 2047, 2047, 2047};
+        {2047, 1023, -1, static_cast<int16_t>(3039 + PARK_ELBOW_OFFSET),
+         2047, 2047, 2047};
     bool PollArmPositionChecks();
     bool PollParkShoulder(bool enabled);
     bool IsParkStageServo(size_t index) const;

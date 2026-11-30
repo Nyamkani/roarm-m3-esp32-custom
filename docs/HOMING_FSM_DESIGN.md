@@ -1,3 +1,23 @@
+## ST3215 Return Level correction (after ACK drain experiment)
+
+ST3215/STS3215 register 8 uses **0/1**, not **1/2**:
+0 = replies only to READ/PING; 1 = replies to all commands,
+including WRITE. This is supported by available ST3215 register
+references and must still be verified on our exact seven servos.
+
+The parameter FSM now reads address 8 at the start of each transaction.
+At level 1 it awaits and validates the WRITE ACK status packet through
+the normal `ReadReply()` path. At level 0 it uses the bounded guarded
+no-ACK path; both paths continue to perform actual register READ
+verification after WRITE, and never automatically resend WRITE.
+
+This replaces the prior incorrect interpretation that level 1 never
+acknowledges a write. Hardware build and validation are outstanding.
+Do not proceed with powered repeated motion testing until the new ACK
+handling is bench-verified with arm independently supported.
+
+---
+
 ## ST3215 UART parameter transaction synchronization (experimental)
 
 After three consecutive PARK -> HOME attempts, the second run showed

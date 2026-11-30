@@ -87,8 +87,8 @@ private:
     size_t expected_rx_size_ = 0;
     uint8_t expected_params_ = 0;
     static constexpr int64_t RESPONSE_TIMEOUT_US = 5000;
-    // Return level 1 may still produce a WRITE status packet. Keep the
-    // UART exclusively owned while any delayed ACK bytes settle.
+    // ST3215 Return Level 0 omits WRITE ACK; guard against stray
+    // late bytes before the follow-up read. Level 1 validates WRITE ACK.
     static constexpr int64_t WRITE_ACK_GUARD_US = 4000;
     static constexpr int64_t WRITE_ACK_QUIET_US = 1500;
     static constexpr int64_t WRITE_ACK_MAX_DRAIN_US = 12000;

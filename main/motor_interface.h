@@ -101,8 +101,9 @@ static constexpr uint8_t SERVO_IDS[MOTOR_COUNT] =
 */
 
 
-#define MOTOR_PERF_LOG_ENABLE 1
+#define MOTOR_PERF_LOG_ENABLE 0 // default: no periodic performance console output
 #define MOTOR_PERF_LOG_PERIOD_US 1000000
+#define MOTOR_POSITION_FB_LOG_ENABLE 0 // default: GUI queries raw feedback via T221
 
 
 // 0: verify operating mode by READ only; never unlock/write EEPROM.

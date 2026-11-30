@@ -168,8 +168,8 @@ esp_err_t ST3215ParameterFSM::SendStep()
     esp_err_t err = ST3215::Serialize(req, tx, sizeof(tx), tx_size);
     if (err != ESP_OK) return err;
 
-    // TX/RX exclusively owned by this task; discarded bytes are never from
-    // another valid transaction. WRITE ACK is expected only at return level 2.
+    // TX/RX exclusively owned by this task. ST3215 Return Level 1
+    // returns a status packet for WRITE; level 0 does not.
     err = uart_flush_input(uart_);
     if (err != ESP_OK) return err;
     if (step_ == Step::WRITE_UNLOCK) unlock_may_have_happened_ = true;
@@ -181,10 +181,9 @@ esp_err_t ST3215ParameterFSM::SendStep()
     expected_params_ = write ? 0 : size;
     rx_started_us_ = esp_timer_get_time();
     rx_size_ = 0; expected_rx_size_ = 0;
-    // At Return Level 1 a WRITE ACK is nominally absent, but some
-    // servos emit a late status frame. Do not start the following READ
-    // until the optional WRITE response has been drained.
-    io_ = (write && return_level_ != 2)
+    // ST3215 register 8: level 0 = no WRITE ACK; level 1 = WRITE ACK.
+    // Preserve guarded no-ACK path for level 0, validate ACK for level 1.
+    io_ = (write && return_level_ == 0)
         ? IO::DRAIN_OPTIONAL_WRITE_ACK : IO::WAIT_REPLY;
     if (io_ == IO::DRAIN_OPTIONAL_WRITE_ACK)
     {
@@ -284,9 +283,13 @@ void ST3215ParameterFSM::CompleteStep(const ST3215Response* response)
     switch (step_) {
     case Step::READ_RETURN_LEVEL:
         return_level_ = response->params[0];
-        if (return_level_ < 1 || return_level_ > 2) {
+        if (return_level_ > 1) {
             Fail(ESP_ERR_INVALID_STATE); return;
         }
+        ESP_LOGI(TAG, "Servo id=%u status return level=%u (WRITE ACK %s)",
+                 static_cast<unsigned>(id_),
+                 static_cast<unsigned>(return_level_),
+                 return_level_ == 1 ? "required" : "not expected");
         Next(Step::READ_CURRENT); break;
     case Step::READ_CURRENT:
     {

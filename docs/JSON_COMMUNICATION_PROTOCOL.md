@@ -1,5 +1,8 @@
 # RoArm-M3 Custom Firmware — JSON Communication Protocol
 
+> **Current branch supplement (2026-12-01):** [CURRENT_FIRMWARE_COMMANDS.md](CURRENT_FIRMWARE_COMMANDS.md) documents the complete current T=0/102/1041/105/210–231 command set, current test gates, T231 ERROR rescan, runtime logging policy and GUI query strategy. The dated tables and examples below are historical and may not reflect the latest supervised-bench build. In particular, T217 FULL HOME has been user-tested in an explicitly enabled build; it is not universally disabled, and T214 preview currently disagrees with actual ID14 PARK target.
+
+
 > **기준 브랜치:** `feature/motion-operation-status` (2026-11-26)
 >
 > **상태:** 현재 소스 코드에서 확인된 명령과 응답을 기술합니다. 예시 응답의 위치/상태 값은 설명용이며 실제 측정값이 아닙니다. **Home은 T=217로 구현되어 있으나 기본 비활성화(실기 미검증) 상태입니다. Pause / Resume / Protective Stop / Calibration은 미구현이며 명령 번호도 배정하지 않았습니다.**

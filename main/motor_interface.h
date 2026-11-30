@@ -429,6 +429,11 @@ private:
     bool arm_stop_pending_ = false;
     // DISARMED ARM preflight retries only while fresh feedback is available.
     // No torque or goal writes occur during the bounded wait.
+    // Entry-only feedback preflight; never retries after a shoulder torque release.
+    enum class PreflightResult : uint8_t { READY, WAITING, TIMEOUT, REJECTED };
+    PreflightResult CheckEntryFeedback(MotorFeedbackFrame& out, int64_t deadline_us,
+                                       const char* operation);
+    static constexpr int64_t PREFLIGHT_WAIT_US = 500000;
     bool arm_preview_pending_ = false;
     int64_t arm_preview_deadline_us_ = 0;
     int64_t arm_preview_last_check_us_ = 0;
@@ -449,6 +454,7 @@ private:
     static constexpr int64_t PARK_GOAL_PERIOD_US = 10000;
     static constexpr int32_t PARK_MAX_TRACKING_ERROR = 160;
     static constexpr int32_t PARK_SHOULDER_COUPLING_TOLERANCE = 64;
+    int64_t park_preflight_deadline_us_ = 0;
     int64_t park_start_us_ = 0;
     uint8_t park_stable_count_ = 0;
     uint8_t park_stage_ = 0; // base/shoulder -> wrist -> roll -> elbow -> gripper
@@ -470,6 +476,7 @@ private:
         VERIFY_SHOULDER_POSITION, RESTORE_SHOULDER, MOVE_REST
     };
     HomePhase home_phase_ = HomePhase::PREPARE;
+    int64_t home_preflight_deadline_us_ = 0;
     void PublishHomeProgress() {
         home_progress_snapshot_.store(
             static_cast<uint16_t>(static_cast<uint8_t>(home_phase_) + 1u) |

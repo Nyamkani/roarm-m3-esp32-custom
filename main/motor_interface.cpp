@@ -2809,7 +2809,7 @@ void MotorInterface::CommComplete()
     }
 #endif
 
-    #if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION
+#if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION && MOTOR_POSITION_FB_LOG_ENABLE
     static int64_t last_log_us = 0;
     const int64_t now_us = esp_timer_get_time();
 

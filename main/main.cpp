@@ -288,6 +288,23 @@ void HandleJsonLine(const char* json) {
         return;
     }
 
+    // T231: ERROR-only explicit diagnostic recovery (no servo writes).
+    // Accepted means rescan requested, NOT physically recovered. INIT will
+    // double-scan servo torque and route retained torque to BOOT_RECOVERY.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) &&
+        type->valuedouble == 231.0)
+    {
+        const cJSON* cmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+        const bool valid = cJSON_IsNumber(cmd) && cmd->valuedouble == 1.0;
+        cJSON_Delete(root);
+        const bool accepted = valid && motor_interface.RequestErrorRecovery();
+        std::printf("{\"T\":231,\"ok\":%s,\"status\":\"%s\"}\n",
+            accepted ? "true" : "false",
+            !valid ? "invalid_command" :
+            accepted ? "accepted" : "motor_unavailable");
+        return;
+    }
+
     // T225: supervised FAULT_HOLD bench entry; creates no fault in UART.
     if (cJSON_IsObject(root) && cJSON_IsNumber(type) &&
         type->valuedouble == 225.0)

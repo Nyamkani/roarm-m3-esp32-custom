@@ -15,6 +15,12 @@
 
 static const char* TAG = "app_main";
 
+// Default console mode for a future GUI: keep JSON replies readable.
+// ERROR remains visible for supervised fault diagnosis; set to INFO when debugging.
+#ifndef ARM_CONSOLE_LOG_LEVEL
+#define ARM_CONSOLE_LOG_LEVEL ESP_LOG_ERROR
+#endif
+
 namespace {
 
 board_handles_t board{};
@@ -686,6 +692,7 @@ void CommandTask(void*) {
 } // namespace
 
 extern "C" void app_main(void) {
+    esp_log_level_set("*", ARM_CONSOLE_LOG_LEVEL);
     if (BoardInitAll(&board) != ESP_OK) {
         ESP_LOGE(TAG, "Board initialization failed");
         return;

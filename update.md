@@ -156,3 +156,27 @@ Default EEPROM mode changes and PWM output remain disabled. Even with no writes,
 3. Review vendor firmware INIT, torque and operating-mode parameters against the custom PWM/PID architecture before changing EEPROM or enabling output.
 4. Validate servo direction, initial position, coupled Shoulder behavior, feedback freshness and safe-stop/command timeout.
 5. Test Pose command → IK → joint mapping → PID → servo output and feedback → FK on hardware before implementing SBC motion planning.
+
+
+## 2026-12-01 — Supervised PARK/FULL HOME and ERROR recovery, GUI-facing logging
+
+**Branch:** `feature/homing-fsm-gated`  
+**Source:** `main/motor_interface.{h,cpp}`, `main/main.cpp`; commands: [docs/CURRENT_FIRMWARE_COMMANDS.md](docs/CURRENT_FIRMWARE_COMMANDS.md).
+
+### Implementation
+- Bounded, shared entry feedback preflight for ARM, PARK, HOME: 500 ms retry while preserving 30 ms per-servo freshness check and existing strict in-motion fault checks.
+- PARK final-stage settling error raised ±10 -> ±15 raw counts. HOME settling and tracking safety checks unchanged.
+- Explicit `T231 cmd=1`: ERROR-only, request read-only INIT double scan; retained torque leads to BOOT_RECOVERY, not blind DISARMED/ARMED. Busy parameter FSM / UART flush failures block rescan.
+- Default runtime logging set to `ESP_LOG_ERROR` for JSON-console GUI compatibility; `MOTOR_PERF_LOG_ENABLE=0`, `MOTOR_POSITION_FB_LOG_ENABLE=0`. No changes to data acquisition or communication cycle rate. JSON request/response remains active.
+
+### Physical validation observed
+- User confirmed full HOME response: `state=ARMED`, `operation=HOME`, `operation_status=COMPLETED`, `home_phase=COMPLETED`, `home_phase_code=11`, `feedback_valid=true`.
+- ERROR recovery logs confirmed T231 accepted, INIT two-pass scan, seven ON torque results and BOOT_RECOVERY (without automatic torque release). Operator reported subsequent T215, ARM, PARK, FULL HOME sequence completion.
+- An earlier PARK stage 0 timeout showed ID12 raw error 12 while ±10 was required. New ±15 condition is source-applied; repeated hardware regression is outstanding.
+- `initialization_complete=false`, `calibration_valid=false`, `move_allowed=false`: normal user MOVE not yet implemented/authorized.
+
+### Known gaps / future GUI tests
+- T214 preview ID14 target=3071 does not match actual PARK target=3024. Do not use preview as actuator truth.
+- T217 admission-side PreviewPositionHome still uses immediate freshness validation before FSM PREPARE retries.
+- Repeat PARK/HOME stability, failure injection and ERROR recovery negative paths; GUI state/feedback polling and logging.
+- This documentation and new logging setup have not yet been independently ESP-IDF-built/flashed/retested after the changes.

@@ -602,10 +602,71 @@ ServoReceiveStatus MotorInterface::ReceiveResponse(ST3215Response& response, int
 
 
 
+void MotorInterface::RecordPositionTracking(bool force, bool terminal, bool freeze)
+{
+    const bool home = state_ == MotorInterfaceState::HOMING;
+    const bool park = state_ == MotorInterfaceState::PARKING;
+    tracking::Sample s{};
+    if (home || park)
+    {
+        constexpr size_t i = tracking::Recorder::SERVO_ID - 11;
+        s.operation = static_cast<uint8_t>(home ? MotorOperation::HOME : MotorOperation::PARK);
+        s.phase = home ? static_cast<uint8_t>(home_phase_) : static_cast<uint8_t>(park_phase_);
+        s.stage = home ? home_stage_ : park_stage_;
+        s.servo_id = tracking::Recorder::SERVO_ID;
+        s.final_goal = home ? HOME_GOALS[i] : PARK_GOALS[i];
+        s.commanded_goal = home ? home_command_.motors[i].target_position :
+                                 park_command_.motors[i].target_position;
+        s.command_valid = home ? home_command_initialized_ : park_command_initialized_;
+        // Per-servo last received value survives incomplete seven-servo cycles.
+        // Its timestamp/validity is retained; never claim it is a fresh full frame.
+        const auto fb = motors_[i].GetFeedback();
+        s.present_position = fb.position; s.present_velocity = fb.velocity;
+        s.present_current = fb.current; s.feedback_timestamp_us = fb.timestamp_us;
+        s.feedback_valid = fb.valid;
+        s.stable_count = home ? home_stable_count_ : park_stable_count_;
+    }
+    else if (state_ == MotorInterfaceState::DISARMING &&
+             GetOperationSnapshot().operation == MotorOperation::PARK &&
+             (GetOperationSnapshot().status == MotorOperationStatus::RUNNING ||
+              GetOperationSnapshot().status == MotorOperationStatus::INTERRUPTED))
+    {
+        // PARK can fail while torque-off is being verified. Retain the last
+        // PARK goals/phase, not a subsequent hold or cleared cycle command.
+        const auto last = GetPositionTracking();
+        if (!last.found) return;
+        s = last.sample;
+    }
+    else return;
+    s.timestamp_us = esp_timer_get_time();
+    s.comm_state = static_cast<uint8_t>(comm_state_);
+    s.reason = tracking_reason_; s.terminal = terminal;
+    portENTER_CRITICAL(&tracking_mux_);
+    tracking_.Append(s, force, freeze);
+    portEXIT_CRITICAL(&tracking_mux_);
+}
+
 void MotorInterface::ChangeState(MotorInterfaceState next)
 {
     if (state_ == next)
         return;
+
+    const bool tracking_exit = state_ == MotorInterfaceState::HOMING ||
+        state_ == MotorInterfaceState::PARKING ||
+        (state_ == MotorInterfaceState::DISARMING &&
+         GetOperationSnapshot().operation == MotorOperation::PARK &&
+         (GetOperationSnapshot().status == MotorOperationStatus::RUNNING ||
+          GetOperationSnapshot().status == MotorOperationStatus::INTERRUPTED));
+    if (tracking_exit)
+    {
+        const bool fault = next == MotorInterfaceState::ERROR || next == MotorInterfaceState::FAULT_HOLD;
+        if (fault && tracking_reason_ == tracking::Reason::NONE)
+            tracking_reason_ = next == MotorInterfaceState::ERROR ?
+                tracking::Reason::ERROR_TRANSITION : tracking::Reason::FAULT_HOLD;
+        const bool park_disarming = state_ == MotorInterfaceState::PARKING &&
+            next == MotorInterfaceState::DISARMING && !park_stop_pending_;
+        RecordPositionTracking(true, !park_disarming, fault);
+    }
 
     // Publish a separate operation result without changing motor behavior.
     // PARK completes only after DISARMING verifies all servo torque is OFF.
@@ -649,6 +710,13 @@ void MotorInterface::ChangeState(MotorInterfaceState next)
 
 void MotorInterface::EnterState(MotorInterfaceState state)
 {
+    if (state == MotorInterfaceState::HOMING || state == MotorInterfaceState::PARKING)
+    {
+        portENTER_CRITICAL(&tracking_mux_);
+        tracking_.Start(); // A frozen fault capture is retained until reboot.
+        portEXIT_CRITICAL(&tracking_mux_);
+        tracking_reason_ = tracking::Reason::NONE;
+    }
     switch (state)
     {
         case MotorInterfaceState::INIT:
@@ -1145,14 +1213,14 @@ void MotorInterface::StateArming()
 
 bool MotorInterface::IsParkStageServo(size_t index) const
 {
-    // Follow vendor order rather than sweeping all joints together:
-    // base + driving shoulder, then wrist, roll, elbow, gripper.
+    // Move in stages rather than sweeping all joints together:
+    // base + driving shoulder, then elbow, wrist, roll, gripper.
     switch (park_stage_)
     {
         case 0: return index == 0 || index == 1;
-        case 1: return index == 4;
-        case 2: return index == 5;
-        case 3: return index == 3;
+        case 1: return index == 3;
+        case 2: return index == 4;
+        case 3: return index == 5;
         case 4: return index == 6;
         default: return false;
     }
@@ -1335,6 +1403,7 @@ void MotorInterface::StateParking()
     }
     if (esp_timer_get_time() - park_start_us_ > PARK_TIMEOUT_US)
     {
+        tracking_reason_ = tracking::Reason::TIMEOUT;
         ESP_LOGE(TAG, "PARK timeout; servo torque may remain enabled");
         EnterError();
         return;
@@ -1603,6 +1672,7 @@ void MotorInterface::StateHoming()
 
     if (home_abort_hold_pending_)
     {
+        tracking_reason_ = tracking::Reason::OPERATOR_ABORT;
         output_inhibit_ = true;
         // Never interrupt UART parameter transactions. If ID13 is OFF or
         // status/feedback is uncertain, fail closed without asserting hold.
@@ -1675,6 +1745,7 @@ void MotorInterface::StateHoming()
     if (home_now_us - home_start_us_ > HOME_MAX_TOTAL_US ||
         home_now_us - home_watchdog_start_us_ > home_stage_limit_us)
     {
+        tracking_reason_ = tracking::Reason::TIMEOUT;
         ESP_LOGE(TAG, "HOME timeout phase=%u stage=%u ID13 last-verified=%u (not live); servo torque unknown",
             static_cast<unsigned>(home_phase_),
             static_cast<unsigned>(home_stage_),
@@ -2330,6 +2401,7 @@ void MotorInterface::CommProcess()
                     !home_safety::CheckRawJointLimit(i, home_command_.motors[i].target_position) ||
                     std::abs(error) > PARK_MAX_TRACKING_ERROR)
                 {
+                    tracking_reason_ = tracking::Reason::TRACKING_OR_LIMIT;
                     if (!TryEnterHomeFaultHold(cycle_feedback_))
                         EnterError();
                     return;
@@ -2411,7 +2483,7 @@ void MotorInterface::CommProcess()
             park_last_goal_us_ = now_us;
             for (size_t i = 0; i < MOTOR_COUNT; ++i)
             {
-                if (PARK_GOALS[i] < 0 || !IsParkStageServo(i)) continue; // vendor sequence
+                if (PARK_GOALS[i] < 0 || !IsParkStageServo(i)) continue; // staged parking
                 const int32_t last = park_command_.motors[i].target_position;
                 const int32_t step = std::clamp(
                     static_cast<int32_t>(PARK_GOALS[i]) - last,
@@ -2648,11 +2720,21 @@ esp_err_t MotorInterface::SendSyncPosition(
     if (err != ESP_OK)
         return err;
 
-    return SendRequest(
-        tx_buffer,
-        tx_len,
-        pdMS_TO_TICKS(2)
-    );
+    const esp_err_t sent = SendRequest(tx_buffer, tx_len, pdMS_TO_TICKS(2));
+    if (state_ == MotorInterfaceState::HOMING || state_ == MotorInterfaceState::PARKING)
+    {
+        for (size_t j = 0; j < servo_count; ++j)
+        {
+            if (ids[j] != tracking::Recorder::SERVO_ID) continue;
+            const int64_t tx_time = esp_timer_get_time();
+            portENTER_CRITICAL(&tracking_mux_);
+            tracking_.Tx(command.motors[tracking::Recorder::SERVO_ID - 11].target_position,
+                         sent == ESP_OK, tx_time);
+            portEXIT_CRITICAL(&tracking_mux_);
+            break;
+        }
+    }
+    return sent;
 }
 
 
@@ -2700,6 +2782,7 @@ void MotorInterface::CommSyncWrite()
 
     if (err != ESP_OK)
     {
+        tracking_reason_ = tracking::Reason::TX_FAILED;
         EnterError();
         return;
     }
@@ -2834,6 +2917,7 @@ void MotorInterface::CommComplete()
     }
 #endif
 
+    RecordPositionTracking();
     ChangeCommState(MotorCommState::IDLE);
 }
 

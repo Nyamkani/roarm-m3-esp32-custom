@@ -4,6 +4,7 @@
 #include "pins.h"
 
 #include <cstddef>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <unistd.h>
@@ -126,6 +127,24 @@ void HandleJsonLine(const char* json) {
     }
 
     const cJSON* type = cJSON_GetObjectItemCaseSensitive(root, "T");
+
+    // T232: one stored position-tracking sample. No ServoTask request/UART1 IO.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) && type->valuedouble == 232.0)
+    {
+        const cJSON* sequence = cJSON_GetObjectItemCaseSensitive(root, "seq");
+        const bool valid = !sequence || (cJSON_IsNumber(sequence) &&
+            std::isfinite(sequence->valuedouble) && sequence->valuedouble >= 0 &&
+            sequence->valuedouble <= 4294967295.0 &&
+            std::floor(sequence->valuedouble) == sequence->valuedouble);
+        const uint32_t seq = valid && sequence ? static_cast<uint32_t>(sequence->valuedouble) : 0;
+        cJSON_Delete(root);
+        if (!valid) { std::puts("{\"T\":232,\"ok\":false,\"error\":\"invalid_sequence\"}"); return; }
+        const auto view = motor_interface.GetPositionTracking(seq);
+        char output[1536];
+        if (tracking::Format(view, output, sizeof(output))) std::puts(output);
+        else std::puts("{\"T\":232,\"ok\":false,\"error\":\"format_overflow\"}");
+        return;
+    }
 
 
     // T=211: Custom diagnostic status request

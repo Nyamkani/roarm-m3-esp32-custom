@@ -19,6 +19,7 @@
 #include "joint_mapper.h"
 #include "calibration_data.h"
 #include "home_safety_config.h"
+#include "position_tracking.h"
 
 
 #include "gpio_config.h"
@@ -218,6 +219,12 @@ public:
     // Read-only diagnostic: current commanded HOME positions during execution.
     bool GetHomeTargets(MotorCommandFrame& out) {
         return home_target_snapshot_.ReadData(out);
+    }
+    tracking::View GetPositionTracking(uint32_t seq = 0) {
+        portENTER_CRITICAL(&tracking_mux_);
+        const auto view = tracking_.Read(seq);
+        portEXIT_CRITICAL(&tracking_mux_);
+        return view;
     }
 
     // Explicit supervised in-place Hold test; never runs in ERROR or HOMING.
@@ -461,7 +468,7 @@ private:
     int64_t park_preflight_deadline_us_ = 0;
     int64_t park_start_us_ = 0;
     uint8_t park_stable_count_ = 0;
-    uint8_t park_stage_ = 0; // base/shoulder -> wrist -> roll -> elbow -> gripper
+    uint8_t park_stage_ = 0; // base/shoulder -> elbow -> wrist -> roll -> gripper
     static constexpr int64_t PARK_TIMEOUT_US = 15000000;
     static constexpr int32_t PARK_STEP_COUNTS = 3;
     // Elbow (ID14) parking clearance: 3039 - 15 counts, to reduce
@@ -503,6 +510,11 @@ private:
     // bit2=ID13 last verified OFF, bits8..15=HomePhase+1, bits16..23=ID13 verification.
     std::atomic<uint32_t> home_fault_diagnostic_{0};
     uint8_t home_stage_ = 0;
+    tracking::Recorder tracking_{};
+    portMUX_TYPE tracking_mux_ = portMUX_INITIALIZER_UNLOCKED;
+    tracking::Reason tracking_reason_ = tracking::Reason::NONE;
+    void RecordPositionTracking(bool force = false, bool terminal = false,
+                                bool freeze = false);
     uint8_t home_stable_count_ = 0;
     uint16_t home_shoulder_goal_ = 0;
     int64_t home_start_us_ = 0;

@@ -2,8 +2,8 @@
 from typing import Any
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal, QThread
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QWheelEvent
-from PySide6.QtWidgets import (QCheckBox, QFileDialog, QHBoxLayout, QLabel,
-    QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTabWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QComboBox, QCheckBox, QFileDialog, QHBoxLayout, QLabel,
+    QMessageBox, QLineEdit, QPlainTextEdit, QPushButton, QSplitter, QTabWidget, QVBoxLayout, QWidget)
 import json
 from app.tracking import TrackingCapture, REASONS, phase_label, plot_value, write_csv
 
@@ -62,22 +62,24 @@ class TrackingPlot(QWidget):
         p.setClipRect(plot)
         for key, color in self.series:
             p.setPen(QPen(QColor(color), 1.8))
-            previous: tuple[QPointF, dict[str, Any]] | None = None
+            previous_by_type: dict[str, tuple[QPointF, dict[str, Any]]] = {}
             for row in visible:
+                kind = row.get('record_type', 'detailed')
+                previous = previous_by_type.get(kind)
                 value = plot_value(row, key)
                 if value is None:
-                    previous = None
+                    previous_by_type.pop(kind, None)
                     continue
                 point = QPointF(plot.left()+(row['timestamp_us']/1e6-lo)/(hi-lo)*plot.width(),
                                 plot.bottom()-(value-bottom)/(top-bottom)*plot.height())
                 # A live 2 Hz view skips firmware's 50 Hz records; do not invent
                 # an oscillation trace by joining missing or invalid samples.
-                if previous and row['seq'] == previous[1]['seq']+1:
+                if previous and row['seq'] == previous[1]['seq']+1 and not row.get('missing_before', False):
                     p.drawLine(previous[0], point)
                 p.drawEllipse(point, 2.5, 2.5)
                 if row['terminal']:
                     p.drawRect(QRectF(point.x()-4, point.y()-4, 8, 8))
-                previous = (point, row)
+                previous_by_type[kind] = (point, row)
         p.restore()
         p.setPen(QColor('#c9d6e3'))
         if not values:
@@ -137,17 +139,26 @@ class TrackingPanel(QWidget):
         self.live_deadline = 0.0
         layout = QVBoxLayout(self)
         note = QLabel('저장된 추종 진단 — 현재 자세/실제 Goal 레지스터가 아님.\n'
-                      'Live ≤2 Hz는 샘플을 건너뜁니다. 진동 분석에는 Frozen 전체 다운로드를 사용하세요.')
+                      'Live ≤2 Hz는 샘플을 건너뜁니다. 진동 분석에는 종료 후 전체 다운로드를 사용하세요.')
         note.setWordWrap(True)
         layout.addWidget(note)
         controls = QHBoxLayout()
         self.latest = QPushButton('최신 T232')
-        self.download = QPushButton('Frozen 전체 받기')
+        self.download = QPushButton('완료 / Fault 기록 받기')
         self.stop = QPushButton('조회 중지')
         self.live = QCheckBox('Live latest ≤2 Hz')
         for widget in (self.latest, self.download, self.stop, self.live):
             controls.addWidget(widget)
         layout.addLayout(controls)
+        self.record_select = QComboBox()
+        for label, value in [('Detailed · 20 ms', 'detailed'), ('Long-term · 3 s + events', 'long_term'), ('Merged · 두 기록 통합', 'merged')]:
+            self.record_select.addItem(label, value)
+        self.record_select.currentIndexChanged.connect(self.select_record_type)
+        layout.addWidget(self.record_select)
+        self.run_input = QLineEdit('0')
+        self.run_input.setPlaceholderText('Run ID (0 = latest; previous_run은 아래 요약 참조)')
+        layout.addWidget(QLabel('조회 Run ID · 0 = 최신 실행 / 이전 Fault는 previous_run으로 조회'))
+        layout.addWidget(self.run_input)
         actions = QHBoxLayout()
         self.export = QPushButton('CSV 저장')
         reset = QPushButton('그래프 시점 복귀')
@@ -191,10 +202,27 @@ class TrackingPanel(QWidget):
         self.refresh()
 
     def begin(self, frozen: bool) -> None:
+        try:
+            run = int(self.run_input.text())
+            if not 0 <= run <= 0xffffffff:
+                raise ValueError()
+        except ValueError:
+            self.capture.message = 'Run ID는 0..4294967295 정수여야 합니다'
+            self.refresh()
+            return
+        self.capture.requested_run = run
         if frozen:
             self.live.setChecked(False)
-        self.capture.start(frozen)
+        self.capture.start(frozen, self.record_select.currentData())
         self.refresh()
+
+    def select_record_type(self) -> None:
+        self.capture.view_type = self.record_select.currentData()
+        if self.capture.mode == 'IDLE':
+            self.capture.record_type = 'detailed' if self.capture.view_type == 'merged' else self.capture.view_type
+        for plot in self.plots:
+            plot.rows = self.capture.rows()
+            plot.reset()
 
     def cancel(self) -> None:
         self.live.setChecked(False)
@@ -207,7 +235,7 @@ class TrackingPanel(QWidget):
         self.capture.connection(connected)
         self.refresh()
 
-    def request(self, now: float) -> dict[str, int] | None:
+    def request(self, now: float) -> dict[str, Any] | None:
         if self.live.isChecked() and self.capture.mode == 'IDLE' and now >= self.live_deadline:
             self.capture.start()
             self.live_deadline = now+.5
@@ -238,11 +266,21 @@ class TrackingPanel(QWidget):
         self.latest.setEnabled(self.connected and idle)
         self.download.setEnabled(self.connected and idle)
         self.live.setEnabled(self.connected and self.capture.mode not in ('DISCOVER', 'DUMP'))
-        self.export.setEnabled(bool(self.capture.records) and self.writer is None)
+        self.export.setEnabled((bool(self.capture.records) or bool(self.capture.archives)) and self.writer is None)
         self.clear.setEnabled(idle)
+        self.record_select.setEnabled(idle)
+        self.run_input.setEnabled(idle)
         meta = self.capture.meta
+        rows = self.capture.rows('merged')
+        operation = ('HOME' if rows[-1]['operation'] == 2 else 'PARK') if rows else '—'
+        span = (rows[-1]['timestamp_us']-rows[0]['timestamp_us'])/1e6 if rows else 0
         self.summary.setText(f"{self.capture.message}\n"
             f"{'CONNECTED' if self.connected else 'OFFLINE'} | run={meta.get('run','—')} | "
+            f"{operation} | Detailed={len(self.capture.rows('detailed'))} Long-term={len(self.capture.rows('long_term'))} | received span={span:.3f}s | "
+            f"previous_run={meta.get('previous_run','—')} evicted_run={meta.get('evicted_run','—')} | "
+            f"status={meta.get('status','legacy')} | type={meta.get('record_type','detailed')} | "
+            f"start/end(us)={meta.get('start_us','—')} / {meta.get('end_us','—')} | "
+            f"truncated={meta.get('truncated',False)} overwritten={meta.get('overwritten',0)} dropped={meta.get('dropped',0)} | "
             f"frozen={meta.get('frozen','—')} | stored={len(self.capture.records)} | "
             f"device seq={meta.get('oldest_seq','—')}..{meta.get('newest_seq','—')} | "
             f"{self.capture.download_status}\n"
@@ -253,7 +291,10 @@ class TrackingPanel(QWidget):
         if QMessageBox.question(self, '로컬 기록 삭제', 'CSV로 저장하지 않은 로컬 기록을 지울까요?\nESP32 frozen 기록은 변경되지 않습니다.') != QMessageBox.StandardButton.Yes:
             return
         self.capture.records.clear()
+        self.capture.archives.clear()
+        self.capture.download_states.clear()
         self.capture.identity = None
+        self.capture.metas.clear()
         self.capture.download_status = 'NOT_DOWNLOADED'
         self.details.clear()
         for plot in self.plots:

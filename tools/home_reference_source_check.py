@@ -6,6 +6,8 @@ Run from repository root: python3 tools/home_reference_source_check.py
 """
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 
 root = Path(__file__).resolve().parents[1]
 header = (root / "main/motor_interface.h").read_text(encoding="utf-8")
@@ -15,7 +17,13 @@ def raw_array(name):
     found = re.search(r"\b" + re.escape(name) + r"\s*\[\s*MOTOR_COUNT\s*\]\s*=\s*\{([^}]+)\}", header)
     if found is None:
         raise AssertionError(f"{name} not declared")
-    return [int(v.strip()) for v in found.group(1).split(",")]
+    offset = re.search(r"PARK_ELBOW_OFFSET\s*=\s*(-?\d+)", header).group(1)
+    with tempfile.TemporaryDirectory() as d:
+        cpp = Path(d)/'constants.cpp'
+        cpp.write_text('#include <cstdint>\n#include <iostream>\nint main(){ constexpr int PARK_ELBOW_OFFSET=' + offset +
+                       '; int values[]={' + found.group(1) + '}; for(auto v:values) std::cout<<v<<" ";}')
+        subprocess.run(['g++', '-std=c++17', str(cpp), '-o', str(Path(d)/'constants')], check=True)
+        return list(map(int, subprocess.check_output([str(Path(d)/'constants')], text=True).split()))
 
 expected = [2043, 1703, 2386, 2927, 1549, 2048, 2046]
 reference = raw_array("HOME_REFERENCE_RAW")

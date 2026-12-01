@@ -15,6 +15,7 @@ def block(text, marker):
         depth += (text[end] == '{') - (text[end] == '}')
         end += 1
     return text[start:end]
+exit_hook = source[source.index('    const bool tracking_exit ='):source.index('    // Publish a separate operation result')]
 selector = block(source, 'bool MotorInterface::IsHomeStageServo(')
 completion = block(source[source.index('void MotorInterface::CommComplete()'):],
                    'if (state_ == MotorInterfaceState::HOMING && home_command_initialized_)')
@@ -27,7 +28,7 @@ harness = r'''
 #define portEXIT_CRITICAL(x) ((void)0)
 int64_t clock_us = 100000;
 int64_t esp_timer_get_time() { return clock_us; }
-enum class MotorInterfaceState { HOMING, PARKING, DISARMING, FAULT_HOLD };
+enum class MotorInterfaceState { HOMING, PARKING, DISARMING, FAULT_HOLD, ERROR, ARMED, DISARMED };
 enum class MotorOperation { NONE, PARK, HOME };
 enum class MotorOperationStatus { RUNNING, INTERRUPTED, COMPLETED };
 struct Feedback { int position=2942, velocity=0, current=42; int64_t timestamp_us=95000; bool valid=true; };
@@ -55,12 +56,27 @@ struct MotorInterface {
     tracking::Reason tracking_reason_=tracking::Reason::NONE;
     tracking::Recorder tracking_;
     tracking::View GetPositionTracking() { return tracking_.Read(); }
-    void RecordPositionTracking(bool force=false, bool terminal=false, bool freeze=false);
+    void RecordPositionTracking(bool force=false, bool terminal=false, bool freeze=false, bool events_only=false);
     bool IsHomeStageServo(size_t index) const SELECTOR
+    bool park_stop_pending_=false;
+    void TrackExit(MotorInterfaceState next) { EXIT_HOOK }
     void CompleteHome() COMPLETION
 };
 ADAPTER
 int main() {
+    MotorInterface normal_home; normal_home.tracking_.Start();
+    normal_home.RecordPositionTracking(); normal_home.TrackExit(MotorInterfaceState::ARMED);
+    assert(normal_home.GetPositionTracking().completed);
+    MotorInterface normal_park; normal_park.state_=MotorInterfaceState::PARKING;
+    normal_park.operation_=MotorOperation::PARK; normal_park.tracking_.Start();
+    normal_park.RecordPositionTracking(); normal_park.TrackExit(MotorInterfaceState::DISARMING);
+    assert(normal_park.GetPositionTracking().recording && !normal_park.GetPositionTracking().completed);
+    normal_park.state_=MotorInterfaceState::DISARMING;
+    normal_park.TrackExit(MotorInterfaceState::DISARMED);
+    assert(normal_park.GetPositionTracking().completed);
+    MotorInterface interrupted; interrupted.tracking_.Start();
+    interrupted.TrackExit(MotorInterfaceState::DISARMING);
+    assert(!interrupted.GetPositionTracking().completed && !interrupted.GetPositionTracking().recording);
     MotorInterface m; m.tracking_.Start();
     m.tracking_.Tx(2927, true, 99000);
     m.RecordPositionTracking();
@@ -122,7 +138,7 @@ int main() {
     std::cout << "PASS production adapter: HOME/PARK, forced fault, post-hold isolation, "
                  "DISARMING failure, missing/stale feedback\n";
 }
-'''.replace('ADAPTER', adapter).replace('SELECTOR', selector).replace('COMPLETION', completion)
+'''.replace('ADAPTER', adapter).replace('EXIT_HOOK', exit_hook).replace('SELECTOR', selector).replace('COMPLETION', completion)
 with tempfile.TemporaryDirectory(prefix='tracking-integration-') as directory:
     cpp = Path(directory) / 'adapter.cpp'
     cpp.write_text(harness)

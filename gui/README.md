@@ -915,97 +915,78 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python tests/safety_fault_smoke.py
 실제 화면 크기의 스크롤 사용성, 기존 수동 동작 회귀를 확인해야 합니다.
 펌웨어는 분석만 수행했으며 수정·commit/push하지 않았습니다.
 
-## Position Tracking — T232 진단 그래프 / CSV
+## Position Tracking — T232 상세 / 장기 기록, 그래프, CSV
 
-로컬 작업 트리의 `main/position_tracking.h`, `main/main.cpp`,
-`docs/POSITION_TRACKING_DIAGNOSTICS.md`를 기준으로 구현했습니다.
-이번 GUI 작업은 펌웨어와 기존 미커밋 변경을 수정하지 않습니다.
-추가 패키지 없이 PySide6 QPainter로 그래프를 그립니다. 실행 방법은 기존과 같습니다.
+[펌웨어 기록 구조와 프로토콜](../docs/POSITION_TRACKING_DIAGNOSTICS.md)을 기준으로 동작합니다.
+현재 자세/모터 정지 확인용이 아닌 **저장된 과거 진단 기록**입니다. `last_tx_goal`은 성공한
+UART 송신값이고 서보 레지스터를 읽은 값이 아닙니다. `servo_goal_readback`은 항상 null입니다.
 
-```bash
-cd gui
-source .venv/bin/activate
-python main.py
-```
+### 조회 방법
 
-### 사용 방법
+1. UART 연결 후 Position Tracking 탭에서 **최신 T232**를 누릅니다. 연결 시 자동 조회/제어는 없습니다.
+2. Detailed(20 ms), Long-term(3 s + 이벤트), Merged(두 기록)를 선택합니다.
+3. Run ID 0은 최신 실행입니다. 요약의 `previous_run`을 입력하면 다른 뱅크의 보존 기록을 조회합니다.
+4. HOME/PARK 종료 후 **완료 / Fault 기록 받기**를 누릅니다. COMPLETED 또는 FAILED/frozen 기록을
+   순차 다운로드합니다. 실행 중에는 전체 다운로드가 대기하고, Live latest만 낮은 우선순위로 허용합니다.
+5. Merged 다운로드는 상세 기록 후 같은 run의 장기 기록을 받습니다. 선택을 바꾸면 받은 기록만 필터링합니다.
+6. **CSV 저장**은 현재 및 이전에 받은 run/session의 부분 기록까지 포함합니다. 파일 쓰기는 별도 QThread에서 합니다.
 
-1. 연결 후 오른쪽 **Position Tracking** 탭을 엽니다. 연결 직후 T232 자동 전송은 없습니다.
-2. **최신 T232**로 저장된 최신 샘플을 확인합니다. 상단 T232 버튼이나 JSON 입력창의
-   `{"T":232}` / `{"T":232,"seq":123}`도 동일한 파서와 기록 저장소를 사용합니다.
-3. **Live latest ≤2 Hz**는 선택 사항이며 기본 OFF입니다. 이는 펌웨어 50 Hz 기록의
-   일부만 받는 조회입니다. 실제 샘플 사이의 진동 주파수나 안정성을 판정하지 않습니다.
-4. Fault 후 `frozen=true`이면 **Frozen 전체 받기**를 누릅니다. 먼저 최신 메타데이터를
-   확인하고 `oldest_seq..newest_seq`를 한 요청씩 받습니다. 128개는 최소 약 64초이며,
-   다른 상태 조회/제어가 있으면 더 오래 걸립니다. `COMPLETE`가 되어야 전체 수신입니다.
-5. **CSV 저장**은 현재 로컬 데이터의 사본을 별도 QThread에서 저장합니다. 다운로드
-   중이거나 연결이 끊겼어도 받은 부분만 저장할 수 있으며, CSV의 `download_status`를
-   확인하세요. 대화상자는 기존 파일 덮어쓰기를 확인합니다.
+Run Summary에는 HOME/PARK, run/status, 시작/종료 ESP timestamp, 두 기록의 로컬 샘플 수,
+수신 범위(초), 장치 seq 범위, frozen/truncated/overwritten/dropped, 이전/퇴거 run이 표시됩니다.
+완료 정보는 물리적 Torque OFF 확인과 다릅니다. 정상 PARK의 firmware COMPLETED는 기존 DISARMED
+및 torque-off 검증 이후에만 기록됩니다. HOME 정상 완료는 ARMED이며 torque OFF가 아닙니다.
 
-**조회 중지**는 앞으로 등록할 T232만 중지합니다. 이미 전송된 응답은 정상 처리하고
-받은 기록은 유지합니다. **로컬 기록 지우기**는 확인 후 PC 메모리만 지우며 ESP32의
-frozen 버퍼를 해제하지 않습니다. 펌웨어에는 clear/rearm 명령이 없습니다.
+### 기록 범위와 누락
 
-### 그래프와 데이터 의미
+- 상세 128개는 최근 약 2.56초, 장기 256개는 3초 주기와 phase/stage, 목표 도달, 종료 이벤트입니다.
+  480초 HOME 흐름을 장기 기록으로 추적하지만 전체 구간의 고주파 진동을 복원할 수는 없습니다.
+- 장기 버퍼 포화 시 최초 구간과 종료 샘플을 보존하고 `truncated/dropped`로 알립니다.
+  상세의 `overwritten`은 최근 구간 이전의 기록 손실을 나타냅니다.
+- 두 뱅크 중 Fault 뱅크는 다음 정상 실행 동안 보존됩니다. 두 뱅크 모두 Fault인 경우
+  다음 실행은 더 오래된 Fault를 대체하며 `evicted_run`에 표시합니다. 메모리는 재부팅 시 사라집니다.
+- GUI는 같은 session/run/type/seq의 중복을 제거하며 run/type/범위 변경, 누락, 응답 불일치를
+  INCOMPLETE로 표시합니다. 이미 받은 부분 기록은 disconnect나 새 run 조회로 삭제하지 않습니다.
+  이전 기록은 CSV에 포함되며 그래프는 현재 선택 run만 그립니다. 로컬 기록 삭제/앱 종료 전 CSV로 보관하세요.
+  현재 run은 최대 2048개이며 이전 run은 로컬 삭제까지 메모리에 남습니다.
+- `COMPLETE`는 요청한 보존 범위를 다운로드했다는 뜻입니다. `truncated/overwritten`이 있으면
+  전체 실행의 모든 상세 샘플을 받았다는 뜻이 아닙니다. uint32 seq wrap 다운로드는 지원하지 않습니다.
 
-- Position: `final_goal`, `commanded_goal`, `last_tx_goal`, `present_position` (counts).
-- Error: `target_error`, `tracking_error` (부호 있는 counts).
-- Velocity / Current: 각각 별도 그래프. current는 raw 값이며 A/mA가 아닙니다.
-- X축은 첫 보유 샘플 기준 ESP32 **기록 시각** 차이(초)입니다. 피드백 시각과 전송 시각은
-  서로 다릅니다. 같은 X축의 actual은 그 기록이 참조한 마지막 피드백이지, 바로 직전
-  목표 전송에 대한 동기 응답이 아닙니다. 정확한 수신 시각/age는 상세와 CSV에 보존합니다.
-- 마우스 휠로 시간축 확대/축소, 드래그로 이동, **그래프 시점 복귀**로 전체 범위를 봅니다.
-  마우스를 올리면 가까운 샘플의 ID, HOME/PARK phase/stage, reason과 원본 필드를 봅니다.
-- 원은 받은 샘플, 사각형은 terminal 샘플입니다. 연속 seq만 선으로 연결합니다.
-  누락 구간을 보간하지 않습니다. invalid 또는 기록 당시 age >30ms인 feedback/error는
-  그래프에서 제외하지만 원본 CSV에는 그대로 보존합니다.
-- `tx_status=FAILED`라도 이전 성공 TX가 유효하면 `last_tx_goal`은 표시됩니다. 실패한
-  명령으로 덮어쓰지 않습니다. `servo_goal_readback`은 항상 **null**이며 그려지지 않습니다.
-- `phase`는 내부 enum입니다. HOME raw phase=9/stage=0을 MOVE_ELBOW로 해석합니다.
-  T229의 `home_phase_code`(내부값+1)와 혼동하지 않습니다.
-- `ok:true`는 기록 존재만 뜻합니다. 현재 자세, 동작 완료, 모터 정지/토크 OFF 확인이 아닙니다.
-  조회 시각이 최근이어도 오래된 frozen 기록은 현재 피드백이 아닙니다.
+### 그래프 / CSV
 
-목표 2927 / 실제 2942는 CSV와 Error 그래프에 -15 counts로 나타납니다. 이를 근거로
-PID, Deadband, 토크 부족 또는 기계적 원인을 자동 확정하지 않습니다. 50 Hz 펌웨어 기록도
-그보다 빠른 진동을 완전히 재현하지 못하며, 현재 보존 구간은 명목상 약 2.56초뿐입니다.
+Position: Final Goal, Commanded Goal, Last TX Goal, Actual Position.
+Error: signed target/tracking error. Velocity와 Current는 별도 그래프(raw 단위, A/mA 아님).
+시간축은 ESP 기록 timestamp로 정렬합니다. Merged에서도 서로 다른 스트림을 이어 붙이지 않습니다.
+같은 스트림의 연속 seq이고 시간 간격이 표준 주기의 1.5배 이내인 경우만 선으로 잇습니다.
+invalid 또는 기록 당시 feedback age >30 ms인 값은 그래프에서 제외하고 CSV에는 보존합니다.
+이벤트가 있는 장기 기록의 간격은 균일하지 않습니다. 휠로 확대, 드래그로 이동, 시점 복귀 버튼으로 초기화합니다.
 
-### 통신 / 보존 정책
+CSV는 UTF-8 BOM이며 session, run, record_type, seq, timestamp_us, 모든 목표/피드백/오차,
+velocity/current, phase/stage, TX 상태/시각, 원본 feedback timestamp/age, stable_count,
+comm_state, terminal/reason/event_flags, capture_status, frozen, start/end, sample_interval_us,
+truncated/overwritten/dropped/missing_before와 다운로드 상태를 저장합니다.
+`servo_goal_readback`은 문자열 `null`로 미측정임을 명시합니다. 이전 run과 새 run을 구분해 분석하세요.
 
-- 기존 SerialWorker와 단일 outstanding 요청을 유지합니다. 추가 포트/Worker는 없습니다.
-- 제어 사전검사·승인·재검증·ACK 대기 중 신규 T232를 보류합니다. ACK 후 RUNNING에서는
-  T211/T229 및 T221 뒤에 낮은 우선순위로 허용합니다. Idle에서는 오류 진단과 Auto
-  T211/T221이 우선입니다. 자동 조회가 밀려도 요청 큐에 누적하지 않습니다.
-- T232는 최소 500ms 간격이며, 일반 JSON 입력에도 동일한 제한을 적용합니다.
-- frozen 다운로드 중에는 별도 수동 JSON T232를 차단해 요청 문맥 혼합을 방지합니다.
-  `seq` 이외의 파라미터(예: cmd), 음수/실수/bool seq, 중복 JSON key, 제어 명령은 차단합니다.
-- frozen 상태/범위/run이 바뀌거나 샘플이 없으면 부분 기록을 보존하고 INCOMPLETE로
-  종료합니다. 특정 seq의 응답이 다르면 Worker는 상관관계 불확실로 연결을 종료합니다.
-  Timeout도 기존 정책대로 연결 종료하며 자동 재전송/Servo OFF/Recovery는 없습니다.
-- T232의 `ok:false,sample:null`은 정상적인 빈 버퍼/기록 부재 응답이며 FSM ERROR가 아닙니다.
-  구형 펌웨어의 미지원 응답/Timeout은 성공으로 표시하지 않습니다.
-- 로컬 보관은 현재 capture 기준 최대 2048개입니다. 동일 seq는 중복 삽입하지 않습니다.
-  새 연결/session, run 또는 servo가 확인되면 이전 capture를 교체하고 그래프를 분리합니다.
-  보관할 기록은 새 capture를 조회하기 전에 CSV로 저장하세요. 연결 해제 자체는 기록을
-  삭제하지 않습니다. uint32 seq wrap을 가로지르는 전체 다운로드는 지원하지 않습니다.
+### 스케줄링과 안전
 
-CSV는 UTF-8 BOM, 한 샘플당 한 행입니다. 모든 펌웨어 샘플 필드와 session, run,
-호스트 수신 UTC 시각, 수신 메타데이터의 frozen 여부, 다운로드 상태를 포함합니다.
-`servo_goal_readback`은 빈칸 대신 문자열 `null`로 저장하여 미측정임을 명시합니다.
-동일 샘플을 다시 받으면 호스트 수신 시각/메타데이터만 갱신하고 펌웨어 기록 시각은 유지합니다.
+제어 사전검사/승인/재검증/ACK > T211/T229 작업 상태 > 일반 T211/T221 > T232 순서입니다.
+단일 SerialWorker/outstanding 요청을 유지하며 T232는 최대 2 Hz, 재전송/추가 UART 없음.
+한 뱅크 최대 384개는 최소 약 192초가 필요합니다. 제어/상태 조회가 있으면 더 느려집니다.
+이미 송신한 응답은 버리지 않고, 수동 작업 중 새 bulk 조회를 보류합니다.
+Timeout은 기존 정책대로 연결을 종료하고 부분 기록을 남깁니다. 자동 Servo OFF/Recovery는 없습니다.
+읽기 전용 JSON 창에서도 T232의 seq/run/record_type만 허용하며 제어 명령은 허용하지 않습니다.
 
-### 테스트 / 실기 확인
+### 검증
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m unittest discover -s tests -q
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/tracking_gui_smoke.py
+QT_QPA_PLATFORM=offscreen .venv/bin/python tests/tracking_runs_gui_smoke.py
 ```
 
-추가 테스트는 strict allowlist, 정상/빈/잘못된 응답, 실제 C++ formatter 호환성,
-frozen 순차 수집과 누락/변경/중지, 전송 실패값, CSV, raw phase 해석, 그래프 유효성,
-Fake Serial에서 요청 우선순위와 승인 중 중지/재개, offscreen 실제 그래프 픽셀을 검사합니다.
-실제 UART/모터는 사용하지 않습니다. 실기에서는 T232 지원 펌웨어 여부, 응답 지연,
-상태 조회와 동시 실행 시 부하, frozen 전체 CSV의 seq 연속성과 기록 내용, OS 화면 배율과
-그래프 조작을 별도로 확인해야 합니다. GUI가 새로운 모터 동작이나 원인 판정을 수행하지 않습니다.
+실제 C++ recorder/formatter의 HOME/PARK/Fault/포화 기록을 Python 파서에 전달하고,
+Fake Serial → SerialWorker → Qt 그래프 픽셀 및 CSV까지 검증합니다. 기존 Manual Control/Pose
+회귀 테스트도 함께 실행합니다. 실기 UART/모터 동작, 실제 ID14 진동 원인 및 보드에서의
+주기 실행 시간/stack high-water는 별도 검증 대상이며 자동 테스트 PASS로 주장하지 않습니다.
 
-이번 T232 추가 후 검증 결과: 전체 단위/Mock/Worker **106개 통과**, 기존 8개와 T232를 포함한 Qt offscreen smoke **9개 통과**. 펌웨어 파일은 작업 전 SHA-256과 일치합니다. 실기 UART/모터 검증은 수행하지 않았습니다.
+이번 통합 검증: GUI 단위/Mock/Worker/C++ 연동 **116개 통과**, Qt offscreen **10개 smoke suite 통과**.
+ESP-IDF 6.1 새 빌드 디렉터리 전체 빌드 및 기존 HOME/PARK 회귀 검사를 통과했습니다. 실물 검증은 미실시입니다.

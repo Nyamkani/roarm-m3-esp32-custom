@@ -190,6 +190,22 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(self.port.writes), 1)
         self.assertFalse(self.worker.accepting.is_set())
 
+    def test_tracking_wrong_run_disconnects_without_retry(self) -> None:
+        self.worker.submit('{"T":232,"seq":1,"run":2}')
+        self.pump_until(lambda: bool(self.port.writes))
+        self.port.feed((json.dumps(tracking_reply(1,run=1))+'\n').encode())
+        self.pump_until(lambda: not self.worker.isRunning())
+        self.assertEqual(self.responses, [])
+        self.assertEqual(len(self.port.writes), 1)
+
+    def test_tracking_wrong_record_type_disconnects(self) -> None:
+        self.worker.submit('{"T":232,"seq":1,"record_type":"long_term"}')
+        self.pump_until(lambda: bool(self.port.writes))
+        self.port.feed((json.dumps(tracking_reply(1))+'\n').encode())
+        self.pump_until(lambda: not self.worker.isRunning())
+        self.assertEqual(self.responses, [])
+        self.assertEqual(len(self.port.writes), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

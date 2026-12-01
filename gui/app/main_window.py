@@ -355,6 +355,10 @@ class MainWindow(QMainWindow):
     def schedule_tracking(self, now: float) -> None:
         # Lowest-priority diagnostics, no independent transport/backlog. Only
         # idle or ACK-accepted RUNNING reaches here, never approval/ACK waiting.
+        if self.tracking.capture.mode in ('DISCOVER', 'DUMP') and (
+                self.control.active or self.control.status.get('state') in ('HOMING', 'PARKING', 'DISARMING')):
+            self.tracking.pause.setText('전체 다운로드 대기 — HOME/PARK 종료 후 조회 (제어/상태 우선)')
+            return
         tracking_request = self.tracking.request(now)
         if tracking_request is not None:
             if self.send_command(json.dumps(tracking_request), internal=True, best_effort=True):

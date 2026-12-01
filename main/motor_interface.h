@@ -220,9 +220,9 @@ public:
     bool GetHomeTargets(MotorCommandFrame& out) {
         return home_target_snapshot_.ReadData(out);
     }
-    tracking::View GetPositionTracking(uint32_t seq = 0) {
+    tracking::View GetPositionTracking(uint32_t seq = 0, tracking::RecordType type = tracking::RecordType::DETAILED, uint32_t run = 0) {
         portENTER_CRITICAL(&tracking_mux_);
-        const auto view = tracking_.Read(seq);
+        const auto view = tracking_.Read(seq, type, run);
         portEXIT_CRITICAL(&tracking_mux_);
         return view;
     }
@@ -514,7 +514,7 @@ private:
     portMUX_TYPE tracking_mux_ = portMUX_INITIALIZER_UNLOCKED;
     tracking::Reason tracking_reason_ = tracking::Reason::NONE;
     void RecordPositionTracking(bool force = false, bool terminal = false,
-                                bool freeze = false);
+                                bool freeze = false, bool events_only = false);
     uint8_t home_stable_count_ = 0;
     uint16_t home_shoulder_goal_ = 0;
     int64_t home_start_us_ = 0;

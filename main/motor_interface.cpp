@@ -602,7 +602,7 @@ ServoReceiveStatus MotorInterface::ReceiveResponse(ST3215Response& response, int
 
 
 
-void MotorInterface::RecordPositionTracking(bool force, bool terminal, bool freeze)
+void MotorInterface::RecordPositionTracking(bool force, bool terminal, bool freeze, bool events_only)
 {
     const bool home = state_ == MotorInterfaceState::HOMING;
     const bool park = state_ == MotorInterfaceState::PARKING;
@@ -642,7 +642,7 @@ void MotorInterface::RecordPositionTracking(bool force, bool terminal, bool free
     s.comm_state = static_cast<uint8_t>(comm_state_);
     s.reason = tracking_reason_; s.terminal = terminal;
     portENTER_CRITICAL(&tracking_mux_);
-    tracking_.Append(s, force, freeze);
+    tracking_.Append(s, force, freeze, events_only);
     portEXIT_CRITICAL(&tracking_mux_);
 }
 
@@ -665,6 +665,12 @@ void MotorInterface::ChangeState(MotorInterfaceState next)
                 tracking::Reason::ERROR_TRANSITION : tracking::Reason::FAULT_HOLD;
         const bool park_disarming = state_ == MotorInterfaceState::PARKING &&
             next == MotorInterfaceState::DISARMING && !park_stop_pending_;
+        const bool completed = (state_ == MotorInterfaceState::HOMING &&
+            next == MotorInterfaceState::ARMED && GetOperationSnapshot().status == MotorOperationStatus::RUNNING) ||
+            (state_ == MotorInterfaceState::DISARMING && next == MotorInterfaceState::DISARMED &&
+             GetOperationSnapshot().status == MotorOperationStatus::RUNNING);
+        if (!park_disarming && !fault && !completed && tracking_reason_ == tracking::Reason::NONE)
+            tracking_reason_ = tracking::Reason::OPERATOR_ABORT;
         RecordPositionTracking(true, !park_disarming, fault);
     }
 
@@ -713,7 +719,7 @@ void MotorInterface::EnterState(MotorInterfaceState state)
     if (state == MotorInterfaceState::HOMING || state == MotorInterfaceState::PARKING)
     {
         portENTER_CRITICAL(&tracking_mux_);
-        tracking_.Start(); // A frozen fault capture is retained until reboot.
+        tracking_.Start(true); // O(1) bank selection; preserve most recent fault bank.
         portEXIT_CRITICAL(&tracking_mux_);
         tracking_reason_ = tracking::Reason::NONE;
     }
@@ -860,6 +866,8 @@ void MotorInterface::EnterState(MotorInterfaceState state)
             ResetPID();
             break;
     }
+    if (state == MotorInterfaceState::HOMING || state == MotorInterfaceState::PARKING)
+        RecordPositionTracking(true);
 }
 
 void MotorInterface::ExitState(MotorInterfaceState state)
@@ -1369,6 +1377,7 @@ void MotorInterface::StateArmed()
 
 void MotorInterface::StateParking()
 {
+    RecordPositionTracking(false, false, false, true);
 #if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION && MOTOR_TORQUE_WRITE_ENABLE && MOTOR_POSITION_OUTPUT_ENABLE && MOTOR_VENDOR_SHOULDER_PARK_ENABLE
     if (servo_request_.exchange(ServoRequest::NONE) == ServoRequest::OFF)
         park_stop_pending_ = true;
@@ -1660,6 +1669,7 @@ bool MotorInterface::TryEnterHomeFaultHoldFromSnapshot(bool operator_abort)
 
 void MotorInterface::StateHoming()
 {
+    RecordPositionTracking(false, false, false, true);
 #if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION && (MOTOR_HOME_EXECUTION_ENABLE || MOTOR_HOME_COMPILE_CHECK) && MOTOR_TORQUE_WRITE_ENABLE && MOTOR_POSITION_OUTPUT_ENABLE
     // A single ServoTask owns HomePhase and home_stage_. Publish a packed
     // consistent read-only diagnostic snapshot before working this iteration.

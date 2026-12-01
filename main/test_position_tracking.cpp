@@ -65,7 +65,7 @@ int main() {
     wide.sample.present_position = wide.sample.present_velocity = wide.sample.present_current = INT32_MIN;
     wide.sample.target_error = wide.sample.tracking_error = INT32_MIN;
     assert(tracking::Format(wide, output, sizeof(output)));
-    tracking::Recorder bench;
+    tracking::Recorder bench; bench.Start(); s.terminal=false; s.reason=tracking::Reason::NONE;
     const auto begin = std::chrono::steady_clock::now();
     for (int i = 0; i < 100000; ++i) { s.timestamp_us = i*20000LL; bench.Append(s); }
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(

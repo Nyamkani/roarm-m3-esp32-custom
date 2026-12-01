@@ -27,7 +27,7 @@ arm = (root / "main/arm_command_interface.cpp").read_text()
 assert len(re.findall(r"type->valuedouble == 232\.0", main)) == 1
 assert not re.search(r"\b232\b", arm)
 handler = main[main.index("// T232:"):main.index("// T=211:")]
-assert "GetPositionTracking(seq)" in handler and "tracking::Format" in handler
+assert "GetPositionTracking(seq," in handler and "tracking::Format" in handler
 assert "SendRequest" not in handler and "parameter_fsm_" not in handler
 complete = motor[motor.index("void MotorInterface::CommComplete()"):motor.index("void MotorInterface::RecordCommunicationError()")]
 assert complete.index("home_stable_count_ = stable") < complete.index("RecordPositionTracking();")

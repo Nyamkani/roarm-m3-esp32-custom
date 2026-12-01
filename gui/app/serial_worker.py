@@ -73,6 +73,8 @@ class SerialWorker(QThread):
         decoder = LineDecoder()
         awaiting_action = False
         requested_sequence = 0
+        requested_type = 'detailed'
+        requested_run = 0
         used_actions: set[ApprovedAction] = set()
         try:
             port = self.serial_factory(port=self.port, baudrate=self.baudrate,
@@ -97,7 +99,10 @@ class SerialWorker(QThread):
                                 used_actions.add(text)
                             else:
                                 command, wire = encode_command(text)
-                                requested_sequence = json.loads(wire).get('seq', 0)
+                                query = json.loads(wire)
+                                requested_sequence = query.get('seq', 0)
+                                requested_type = query.get('record_type', 'detailed')
+                                requested_run = query.get('run', 0)
                         except ValueError as exc:
                             if type(text) is ApprovedAction:
                                 raise  # No silent action retry after failed authorization.
@@ -154,6 +159,10 @@ class SerialWorker(QThread):
                             requested_sequence and data.get('ok') is True and
                             data['sample']['seq'] != requested_sequence):
                         raise ValueError('T232 sequence mismatch; request correlation uncertain')
+                    if self.gate.pending == 232 and data.get('T') == 232 and 'error' not in data:
+                        if (data.get('record_type', 'detailed') != requested_type or
+                                (requested_run and data.get('run') != requested_run)):
+                            raise ValueError('T232 run/type mismatch; request correlation uncertain')
                     result = self.gate.receive(data, time.monotonic())
                     if result is not None:
                         self.response_timed.emit(data, time.monotonic())

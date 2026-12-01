@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <unistd.h>
 
 #include "cJSON.h"
@@ -132,15 +133,23 @@ void HandleJsonLine(const char* json) {
     if (cJSON_IsObject(root) && cJSON_IsNumber(type) && type->valuedouble == 232.0)
     {
         const cJSON* sequence = cJSON_GetObjectItemCaseSensitive(root, "seq");
-        const bool valid = !sequence || (cJSON_IsNumber(sequence) &&
+        bool valid = !sequence || (cJSON_IsNumber(sequence) &&
             std::isfinite(sequence->valuedouble) && sequence->valuedouble >= 0 &&
             sequence->valuedouble <= 4294967295.0 &&
             std::floor(sequence->valuedouble) == sequence->valuedouble);
         const uint32_t seq = valid && sequence ? static_cast<uint32_t>(sequence->valuedouble) : 0;
+        const cJSON* record = cJSON_GetObjectItemCaseSensitive(root, "record_type");
+        const bool longitudinal = cJSON_IsString(record) && std::strcmp(record->valuestring, "long_term") == 0;
+        valid = valid && (!record || longitudinal || (cJSON_IsString(record) && std::strcmp(record->valuestring, "detailed") == 0));
+        const cJSON* requested_run = cJSON_GetObjectItemCaseSensitive(root, "run");
+        valid = valid && (!requested_run || (cJSON_IsNumber(requested_run) &&
+            std::isfinite(requested_run->valuedouble) && requested_run->valuedouble >= 0 &&
+            requested_run->valuedouble <= 4294967295.0 && std::floor(requested_run->valuedouble) == requested_run->valuedouble));
+        const uint32_t run = valid && requested_run ? static_cast<uint32_t>(requested_run->valuedouble) : 0;
         cJSON_Delete(root);
         if (!valid) { std::puts("{\"T\":232,\"ok\":false,\"error\":\"invalid_sequence\"}"); return; }
-        const auto view = motor_interface.GetPositionTracking(seq);
-        char output[1536];
+        const auto view = motor_interface.GetPositionTracking(seq, longitudinal ? tracking::RecordType::LONG_TERM : tracking::RecordType::DETAILED, run);
+        char output[2048];
         if (tracking::Format(view, output, sizeof(output))) std::puts(output);
         else std::puts("{\"T\":232,\"ok\":false,\"error\":\"format_overflow\"}");
         return;

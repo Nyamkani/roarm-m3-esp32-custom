@@ -47,11 +47,15 @@ def encode_command(text: str) -> tuple[int, bytes]:
     command = data["T"]
     if type(command) is not int or command not in COMMANDS:
         raise ValueError("읽기 전용 T211/219/220/221/222/229/230/232만 허용합니다")
-    allowed = {'T', 'seq'} if command == 232 else {'T'}
+    allowed = {'T', 'seq', 'record_type', 'run'} if command == 232 else {'T'}
     if set(data) - allowed:
         raise ValueError('허용되지 않은 추가 필드; T232에만 seq 허용')
     if 'seq' in data and (type(data['seq']) is not int or not 0 <= data['seq'] <= 0xffffffff):
         raise ValueError('seq는 0..4294967295 정수여야 합니다')
+    if 'run' in data and (type(data['run']) is not int or not 0 <= data['run'] <= 0xffffffff):
+        raise ValueError('invalid run')
+    if 'record_type' in data and data['record_type'] not in ('detailed', 'long_term'):
+        raise ValueError('invalid record_type')
     return command, (json.dumps(data, separators=(",", ":")) + "\n").encode()
 
 

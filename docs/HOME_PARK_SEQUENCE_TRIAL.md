@@ -1,5 +1,7 @@
 # HOME/PARK 순서 및 5 counts 시험 준비
 
+> **Documentation scope — v0.2.3 (2026-12-02):** Historical sequence/ramp trial. The earlier PARK ID13 Torque OFF/restore and ID13=-1 descriptions are obsolete. Current PARK drives ID11+ID12+ID13 together, then ID15→ID16→ID17→ID14, with dual Shoulder targets 1023/3071. HOME still has its distinct passive-ID13 alignment. For currently applicable commands and limits, use [CURRENT_FIRMWARE_COMMANDS.md](CURRENT_FIRMWARE_COMMANDS.md) and [documentation index](README.md). Historical sections below are retained for traceability.
+
 ## 적용 범위
 
 이 변경은 firmware의 PARK stage selector와 HOME/PARK 공통 ramp 증분만 변경합니다.

@@ -200,7 +200,8 @@ if (t == 210.0)
         result = CommandResult::MOTOR_UNAVAILABLE;
         break;
     #else
-        if (motor_.GetState() != MotorInterfaceState::DISARMED
+        if (motor_.IsRegisterDiagnosticsBusy() ||
+            motor_.GetState() != MotorInterfaceState::DISARMED
 #if MOTOR_CONTROL_MODE != MOTOR_CONTROL_POSITION
             || !has_target_
 #endif

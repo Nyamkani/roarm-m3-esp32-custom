@@ -1,0 +1,24 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+// Waveshare ST3215 product-linked ST memory table; see diagnostics document.
+// Raw unsigned wire values only, NOT inferred PID gains or physical units.
+namespace servo_diagnostics {
+struct Register { const char* name; uint8_t address, size; bool eeprom; };
+inline constexpr Register REGISTERS[] = {
+    {"operating_mode",33,1,true}, {"goal_position",42,2,false},
+    {"position_p",21,1,true}, {"position_i",23,1,true}, {"position_d",22,1,true},
+    {"deadband_positive",26,1,true}, {"deadband_negative",27,1,true},
+    {"goal_speed",46,2,false}, {"acceleration",41,1,false},
+    {"torque_limit",48,2,false}, {"torque_enable",40,1,false},
+    {"max_torque",16,2,true}, {"phase",18,1,true},
+    {"firmware_major",0,1,false}, {"firmware_minor",1,1,false},
+    {"servo_version_major",3,1,false}, {"servo_version_minor",4,1,false}
+};
+inline constexpr size_t REGISTER_COUNT = sizeof(REGISTERS)/sizeof(REGISTERS[0]);
+inline bool Allowed(uint8_t address, size_t size) {
+    for (const auto& r : REGISTERS) if (r.address == address && r.size == size) return true;
+    return false;
+}
+}

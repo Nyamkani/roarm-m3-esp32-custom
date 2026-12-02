@@ -15,6 +15,7 @@
 #include "st3215.h"
 #include "shared_snapshot.h"
 #include "st3215_parameter_fsm.h"
+#include "st3215_register_diagnostics.h"
 #include "pid.h"
 #include "joint_mapper.h"
 #include "calibration_data.h"
@@ -198,6 +199,14 @@ class MotorInterface
 public:
     esp_err_t Initialize(const board_handles_t& board);
 
+    // T233 mailbox only; CommandTask never calls ParameterFSM/UART.
+    servo_diagnostics::Status RequestRegisterDiagnostics(uint8_t id, uint32_t& sequence);
+    servo_diagnostics::Snapshot GetRegisterDiagnostics() {
+        servo_diagnostics::Snapshot result{};
+        register_diagnostic_snapshot_.ReadData(result);
+        return result;
+    }
+    bool IsRegisterDiagnosticsBusy() const { return register_diagnostic_busy_.load(); }
     ST3215* GetMotor(size_t index);
     void RequestServoOn();
     void RequestServoOff();
@@ -510,6 +519,12 @@ private:
     // bit2=ID13 last verified OFF, bits8..15=HomePhase+1, bits16..23=ID13 verification.
     std::atomic<uint32_t> home_fault_diagnostic_{0};
     uint8_t home_stage_ = 0;
+    std::atomic<bool> register_diagnostic_busy_{false};
+    std::atomic<uint8_t> register_diagnostic_request_{0};
+    uint32_t register_diagnostic_sequence_ = 0; // CommandTask sole writer
+    SharedSnapshot<servo_diagnostics::Snapshot> register_diagnostic_snapshot_{};
+    servo_diagnostics::Reader register_diagnostic_reader_{};
+    bool ProcessRegisterDiagnostics();
     tracking::Recorder tracking_{};
     portMUX_TYPE tracking_mux_ = portMUX_INITIALIZER_UNLOCKED;
     tracking::Reason tracking_reason_ = tracking::Reason::NONE;

@@ -902,8 +902,59 @@ void MotorInterface::ExitCommState(MotorCommState state)
         ResetReceive();
 }
 
+servo_diagnostics::Status MotorInterface::RequestRegisterDiagnostics(uint8_t id, uint32_t& sequence)
+{
+    using servo_diagnostics::Status;
+    sequence = 0;
+    if (id < 11 || id > 17 || GetState() != MotorInterfaceState::DISARMED || !IsTorqueOffVerified())
+        return Status::NOT_ALLOWED;
+    if (servo_request_.load() != ServoRequest::NONE) return Status::BUSY;
+    bool expected = false;
+    if (!register_diagnostic_busy_.compare_exchange_strong(expected, true)) return Status::BUSY;
+    servo_diagnostics::Snapshot pending{};
+    pending.id = id; pending.status = Status::ACCEPTED;
+    pending.sequence = sequence = ++register_diagnostic_sequence_;
+    pending.requested_us = esp_timer_get_time();
+    register_diagnostic_snapshot_.Write(pending);
+    register_diagnostic_request_.store(id); // publish after snapshot initialization
+    return Status::ACCEPTED;
+}
+
+bool MotorInterface::ProcessRegisterDiagnostics()
+{
+    using servo_diagnostics::Status;
+    const uint8_t id = register_diagnostic_request_.exchange(0);
+    const bool allowed = state_ == MotorInterfaceState::DISARMED && torque_off_verified_;
+    if (id) {
+        auto pending = GetRegisterDiagnostics();
+        if (!allowed || arm_preview_pending_ || servo_request_.load() != ServoRequest::NONE ||
+            comm_state_ != MotorCommState::IDLE || parameter_fsm_.GetResult() == ST3215ParameterFSM::Result::BUSY) {
+            pending.status = allowed ? Status::BUSY : Status::NOT_ALLOWED;
+            pending.reason = allowed ? "UART_OR_CONTROL_BUSY" : "STATE_OR_TORQUE_NOT_ALLOWED";
+            pending.completed_us = esp_timer_get_time();
+            register_diagnostic_snapshot_.Write(pending);
+            register_diagnostic_busy_.store(false);
+            return false;
+        }
+        register_diagnostic_reader_.Begin(id, pending.sequence, pending.requested_us);
+    }
+    if (!register_diagnostic_reader_.Active()) return false;
+    const bool owns_uart = register_diagnostic_reader_.Poll(parameter_fsm_, esp_timer_get_time(),
+        allowed, comm_state_ == MotorCommState::IDLE,
+        arm_preview_pending_ || servo_request_.load() != ServoRequest::NONE);
+    register_diagnostic_snapshot_.Write(register_diagnostic_reader_.Get());
+    if (!register_diagnostic_reader_.Active()) {
+        // Existing recovery drain prevents a late raw reply being mistaken for
+        // feedback/ARM verification. It retains the existing error policy.
+        if (register_diagnostic_reader_.NeedsRecovery()) ChangeCommState(MotorCommState::RX_RECOVERY);
+        register_diagnostic_busy_.store(false);
+    }
+    return owns_uart;
+}
+
 void MotorInterface::ProcessInterfaceFSM()
 {
+    if (ProcessRegisterDiagnostics()) return;
     switch (state_)
     {
         case MotorInterfaceState::INIT: StateInit(); break;

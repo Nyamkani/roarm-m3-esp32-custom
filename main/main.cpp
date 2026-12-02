@@ -129,6 +129,37 @@ void HandleJsonLine(const char* json) {
 
     const cJSON* type = cJSON_GetObjectItemCaseSensitive(root, "T");
 
+    // T233: submit a read-only mailbox request, or retrieve its memory snapshot.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) && type->valuedouble == 233.0) {
+        const cJSON* id = cJSON_GetObjectItemCaseSensitive(root, "id");
+        bool valid = true;
+        unsigned fields = 0;
+        for (const cJSON* field = root->child; field; field = field->next) {
+            ++fields;
+            if (!field->string || (std::strcmp(field->string,"T") && std::strcmp(field->string,"id"))) valid = false;
+        }
+        valid = valid && fields == (id ? 2u : 1u) && (!id || (cJSON_IsNumber(id) &&
+            std::isfinite(id->valuedouble) && id->valuedouble >= 11 && id->valuedouble <= 17 &&
+            std::floor(id->valuedouble) == id->valuedouble));
+        const uint8_t servo = valid && id ? static_cast<uint8_t>(id->valuedouble) : 0;
+        const bool submit = id != nullptr;
+        cJSON_Delete(root);
+        if (!valid) { std::puts("{\"T\":233,\"ok\":false,\"status\":\"INVALID_REQUEST\"}"); return; }
+        if (submit) {
+            uint32_t sequence = 0;
+            const auto result = motor_interface.RequestRegisterDiagnostics(servo, sequence);
+            std::printf("{\"T\":233,\"ok\":%s,\"id\":%u,\"request_seq\":%lu,\"status\":\"%s\",\"timestamp_us\":%lld}\n",
+                result == servo_diagnostics::Status::ACCEPTED ? "true":"false", unsigned(servo),
+                (unsigned long)sequence, servo_diagnostics::Name(result), (long long)esp_timer_get_time());
+        } else {
+            const auto snapshot = motor_interface.GetRegisterDiagnostics();
+            char output[servo_diagnostics::JSON_CAPACITY];
+            if (servo_diagnostics::Format(snapshot, output, sizeof(output))) std::puts(output);
+            else std::puts("{\"T\":233,\"ok\":false,\"status\":\"FORMAT_ERROR\"}");
+        }
+        return;
+    }
+
     // T232: one stored position-tracking sample. No ServoTask request/UART1 IO.
     if (cJSON_IsObject(root) && cJSON_IsNumber(type) && type->valuedouble == 232.0)
     {

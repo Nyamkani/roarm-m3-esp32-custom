@@ -36,6 +36,26 @@ uint8_t ST3215ParameterFSM::ReadSize(Step s, uint8_t target_size)
     }
 }
 
+esp_err_t ST3215ParameterFSM::BeginRawRead(uint8_t id, uint8_t address, size_t size)
+{
+    if (result_ == Result::BUSY || unlock_may_have_happened_) return ESP_ERR_INVALID_STATE;
+    if (id > 0xFD || uart_ == UART_NUM_MAX) return ESP_ERR_INVALID_ARG;
+    if (!servo_diagnostics::Allowed(address, size)) return ESP_ERR_NOT_SUPPORTED;
+    id_ = id; address_ = address; size_ = static_cast<uint8_t>(size);
+    raw_read_ = true; verify_only_ = true; ++raw_sequence_;
+    error_ = ESP_OK; result_ = Result::BUSY;
+    Next(Step::RAW_READ);
+    return ESP_OK;
+}
+
+void ST3215ParameterFSM::FinishRaw(esp_err_t error, uint16_t value)
+{
+    error_ = error;
+    result_ = error == ESP_OK ? Result::SUCCESS : Result::FAILED;
+    raw_snapshot_ = {raw_sequence_, id_, address_, size_, value,
+                     esp_timer_get_time(), error, error == ESP_OK};
+}
+
 esp_err_t ST3215ParameterFSM::Begin(uint8_t id, Register reg,
                                    const uint8_t* data, size_t size,
                                    Storage storage, bool verify_only)
@@ -61,6 +81,7 @@ esp_err_t ST3215ParameterFSM::Begin(uint8_t id, Register reg,
                     (static_cast<uint16_t>(data[1]) << 8)) > 1000)
         return ESP_ERR_INVALID_ARG;
 
+    raw_read_ = false;
     id_ = id; address_ = a; size_ = static_cast<uint8_t>(size);
     desired_ = {}; std::memcpy(desired_.data(), data, size);
     storage_ = storage; verify_only_ = verify_only; return_level_ = 1;
@@ -130,6 +151,7 @@ void ST3215ParameterFSM::Next(Step step)
 }
 void ST3215ParameterFSM::Fail(esp_err_t error)
 {
+    if (raw_read_) { FinishRaw(error); return; }
     ESP_LOGE(TAG,
              "Parameter FSM failure id=%u reg=%u step=%u verify_only=%u "
              "err=%s rx=%u/%u expected_params=%u",
@@ -151,6 +173,7 @@ void ST3215ParameterFSM::Fail(esp_err_t error)
 esp_err_t ST3215ParameterFSM::SendStep()
 {
     const bool write = IsWrite(step_);
+    if (raw_read_ && (write || step_ != Step::RAW_READ)) return ESP_ERR_INVALID_STATE;
     const uint8_t address = ReadAddress(step_, address_);
     const uint8_t size = ReadSize(step_, size_);
     uint8_t special_value = 0;
@@ -281,6 +304,10 @@ esp_err_t ST3215ParameterFSM::DrainOptionalWriteAck(bool& complete)
 void ST3215ParameterFSM::CompleteStep(const ST3215Response* response)
 {
     switch (step_) {
+    case Step::RAW_READ:
+        FinishRaw(ESP_OK, static_cast<uint16_t>(response->params[0]) |
+            (size_ == 2 ? static_cast<uint16_t>(response->params[1]) << 8 : 0));
+        break;
     case Step::READ_RETURN_LEVEL:
         return_level_ = response->params[0];
         if (return_level_ > 1) {

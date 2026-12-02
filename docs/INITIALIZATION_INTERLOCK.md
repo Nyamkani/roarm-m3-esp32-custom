@@ -1,5 +1,7 @@
 # Initialization / MOVE interlock — phase 1
 
+> **Documentation scope — v0.2.3 (2026-12-02):** Initialization/calibration interlock is still fail-closed for ordinary MOVE. Separately gated HOME/PARK execution has been tested physically; descriptions below claiming HOME is universally disabled are from earlier project phases. For currently applicable commands and limits, use [CURRENT_FIRMWARE_COMMANDS.md](CURRENT_FIRMWARE_COMMANDS.md) and [documentation index](README.md). Historical sections below are retained for traceability.
+
 Status: implemented in source; build and hardware smoke test of this change are pending.
 
 ## Approved architecture

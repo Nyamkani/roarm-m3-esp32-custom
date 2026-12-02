@@ -8,6 +8,8 @@ Waveshare **RoArm-M3**의 ESP32 제어 보드에서 동작하는 독립적인 **
 
 ## Demonstration — v0.2.3 (HOME / PARK)
 
+> **Media upload pending:** the full-length GIF files are prepared, but `docs/media/roarm_m3_demo.gif` and `docs/media/roarm_m3_screen_demo.gif` have not yet been uploaded to this branch. The previews below will appear after both binary assets are added at those exact paths.
+
 The following clips preserve the **full recorded sequence**, not just selected highlights. Both are from the supervised v0.2.3 bench setup. The physical motion and GUI display are test evidence, not a safety certification or a demonstration of general T102/T1041 MOVE.
 
 ### Real hardware — full HOME/PARK sequence (~29 s)

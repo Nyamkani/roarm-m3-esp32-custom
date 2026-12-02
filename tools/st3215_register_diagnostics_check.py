@@ -9,6 +9,12 @@ root=Path(__file__).resolve().parents[1]
 source=(root/'main/motor_interface.cpp').read_text()
 start=source.index('servo_diagnostics::Status MotorInterface::RequestRegisterDiagnostics(')
 adapter=source[start:source.index('void MotorInterface::ProcessInterfaceFSM()',start)]
+def block(text, marker):
+    start=text.index('{',text.index(marker)); depth=1; end=start+1
+    while depth:
+        depth+=(text[end]=='{')-(text[end]=='}'); end+=1
+    return text[start:end]
+recovery=block(source,'void MotorInterface::CommRxRecovery(')
 main=(root/'main/main.cpp').read_text()
 handler=main[main.index('    // T233:'):main.index('    // T232:')]
 assert '233' not in (root/'main/arm_command_interface.cpp').read_text()
@@ -59,7 +65,15 @@ struct MotorInterface {
     MotorInterface() { parameter_fsm_.SetPort(UART_NUM_1); }
     MotorInterfaceState GetState() const {return state_;}
     bool IsTorqueOffVerified() const {return torque_off_verified_;}
-    void ChangeCommState(MotorCommState next) {comm_state_=next;}
+    void ChangeCommState(MotorCommState next) {comm_state_=next;rx_recovery_start_us_=now_us;}
+    unsigned recovery_calls=0;
+    int64_t rx_recovery_start_us_=0;
+    static constexpr int64_t RX_RECOVERY_US=2000;
+    uart_port_t uart_num_=UART_NUM_1;
+    void ResetReceive() { ++recovery_calls; }
+    void EnterError() {state_=MotorInterfaceState::ERROR;comm_state_=MotorCommState::IDLE;}
+    void HandleCommunicationFailure() {assert(state_==MotorInterfaceState::ERROR);}
+    void CommRxRecovery() RECOVERY_BODY
     servo_diagnostics::Snapshot GetRegisterDiagnostics() {servo_diagnostics::Snapshot s;register_diagnostic_snapshot_.ReadData(s);return s;}
     servo_diagnostics::Status RequestRegisterDiagnostics(uint8_t,uint32_t&);
     bool ProcessRegisterDiagnostics();
@@ -75,9 +89,8 @@ void HandleJsonLine(const char* line) {
 void test_motor_adapter() {
     using namespace servo_diagnostics;
     uint32_t seq=0;
-    for(auto state:{MotorInterfaceState::ARMED,MotorInterfaceState::HOMING,MotorInterfaceState::PARKING,
-        MotorInterfaceState::ARMING,MotorInterfaceState::DISARMING,MotorInterfaceState::FAULT_HOLD,
-        MotorInterfaceState::ERROR,MotorInterfaceState::INIT,MotorInterfaceState::BOOT_RECOVERY}) {
+    for(auto state:{MotorInterfaceState::ARMING,MotorInterfaceState::DISARMING,MotorInterfaceState::FAULT_HOLD,
+        MotorInterfaceState::INIT,MotorInterfaceState::BOOT_RECOVERY}) {
         MotorInterface m; m.state_=state;
         assert(m.RequestRegisterDiagnostics(14,seq)==Status::NOT_ALLOWED);
         assert(!m.ProcessRegisterDiagnostics());
@@ -85,7 +98,7 @@ void test_motor_adapter() {
     MotorInterface changed; changed.RequestRegisterDiagnostics(14,seq);
     changed.state_=MotorInterfaceState::HOMING;
     assert(!changed.ProcessRegisterDiagnostics());
-    assert(changed.GetRegisterDiagnostics().status==Status::NOT_ALLOWED);
+    assert(changed.GetRegisterDiagnostics().status==Status::BUSY);
     MotorInterface off; off.torque_off_verified_=false;
     assert(off.RequestRegisterDiagnostics(14,seq)==Status::NOT_ALLOWED);
     MotorInterface busy; busy.comm_state_=MotorCommState::WAIT_RESPONSE;
@@ -95,6 +108,38 @@ void test_motor_adapter() {
     assert(param.RequestRegisterDiagnostics(14,seq)==Status::ACCEPTED);
     assert(!param.ProcessRegisterDiagnostics()); assert(param.GetRegisterDiagnostics().status==Status::BUSY);
     assert(packets.empty());
+    for(auto state:{MotorInterfaceState::HOMING,MotorInterfaceState::PARKING}) {
+        MotorInterface m; m.state_=state;
+        assert(m.RequestRegisterDiagnostics(12,seq)==Status::BUSY);
+        assert(!m.ProcessRegisterDiagnostics());
+    }
+    for(auto state:{MotorInterfaceState::DISARMED,MotorInterfaceState::ARMED,MotorInterfaceState::ERROR}) {
+        MotorInterface occupied; occupied.state_=state;
+        occupied.torque_off_verified_=(state==MotorInterfaceState::DISARMED);
+        occupied.comm_state_=MotorCommState::WAIT_RESPONSE;
+        auto before=packets.size();
+        assert(occupied.RequestRegisterDiagnostics(12,seq)==Status::ACCEPTED);
+        assert(!occupied.ProcessRegisterDiagnostics());
+        assert(occupied.GetRegisterDiagnostics().status==Status::BUSY && packets.size()==before);
+        MotorInterface parameter; parameter.state_=state;
+        parameter.torque_off_verified_=(state==MotorInterfaceState::DISARMED);
+        parameter.parameter_fsm_.BeginRawRead(12,33,1);
+        assert(parameter.RequestRegisterDiagnostics(13,seq)==Status::ACCEPTED);
+        assert(!parameter.ProcessRegisterDiagnostics());
+        assert(parameter.GetRegisterDiagnostics().status==Status::BUSY && packets.size()==before);
+        for(uint8_t id:{12,13}) {
+            MotorInterface m; m.state_=state;
+            m.torque_off_verified_=(state==MotorInterfaceState::DISARMED);
+            assert(m.RequestRegisterDiagnostics(id,seq)==Status::ACCEPTED);
+            for(int i=0;i<1000 && m.register_diagnostic_busy_;++i) {
+                m.ProcessRegisterDiagnostics(); now_us+=1000;
+            }
+            assert(m.GetRegisterDiagnostics().status==Status::COMPLETE);
+            assert(m.GetRegisterDiagnostics().id==id);
+            assert(m.state_==state); // no recovery or torque/state transition
+        }
+    }
+    read_only();
     for(auto control:{ServoRequest::ON,ServoRequest::HOME,ServoRequest::PARK,ServoRequest::OFF}) {
         MotorInterface m; m.RequestRegisterDiagnostics(14,seq); assert(m.ProcessRegisterDiagnostics());
         assert(m.register_diagnostic_busy_.load());
@@ -120,8 +165,22 @@ void test_motor_adapter() {
     assert(failed.GetRegisterDiagnostics().status==Status::FAILED);
     assert(failed.comm_state_==MotorCommState::RX_RECOVERY);
     corruption=0;
+    MotorInterface error; error.state_=MotorInterfaceState::ERROR; error.torque_off_verified_=false;
+    corruption=1; error.RequestRegisterDiagnostics(13,seq);
+    for(int i=0;i<50 && error.register_diagnostic_busy_;++i) {error.ProcessRegisterDiagnostics();now_us+=1000;}
+    assert(error.GetRegisterDiagnostics().status==Status::FAILED);
+    assert(error.comm_state_==MotorCommState::RX_RECOVERY);
+    assert(error.ProcessRegisterDiagnostics() && error.comm_state_==MotorCommState::RX_RECOVERY);
+    now_us+=2000;
+    assert(error.ProcessRegisterDiagnostics() && error.recovery_calls==1);
+    assert(error.state_==MotorInterfaceState::ERROR);
+    corruption=0;
+    assert(error.RequestRegisterDiagnostics(13,seq)==Status::ACCEPTED);
+    for(int i=0;i<1000 && error.register_diagnostic_busy_;++i) {error.ProcessRegisterDiagnostics();now_us+=1000;}
+    assert(error.GetRegisterDiagnostics().status==Status::COMPLETE);
+    read_only();
 }
-'''.replace('ADAPTER',adapter).replace('HANDLER',handler)
+'''.replace('ADAPTER',adapter).replace('HANDLER',handler).replace('RECOVERY_BODY',recovery)
     (d/'motor_diagnostics_adapter.inc').write_text(fixture)
     cjson=root/'managed_components/espressif__cjson/cJSON'
     if not (cjson/'cJSON.c').exists(): cjson=root/'managed_components/espressif__cjson'

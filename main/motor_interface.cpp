@@ -651,6 +651,7 @@ void MotorInterface::ChangeState(MotorInterfaceState next)
     if (state_ == next)
         return;
 
+    ResetPositionSettlement();
     const bool tracking_exit = state_ == MotorInterfaceState::HOMING ||
         state_ == MotorInterfaceState::PARKING ||
         (state_ == MotorInterfaceState::DISARMING &&
@@ -811,10 +812,11 @@ void MotorInterface::EnterState(MotorInterfaceState state)
             park_command_ = {};
             park_command_initialized_ = false;
             park_goal_busy_ = false;
-            park_shoulder_hold_count_ = 0;
+            park_torque_verified_ = 0;
+            park_seed_pending_ = false;
             park_last_goal_us_ = 0;
             output_inhibit_ = true;
-            park_phase_ = ParkPhase::RELEASE_SHOULDER;
+            park_phase_ = ParkPhase::PREPARE;
             park_start_us_ = esp_timer_get_time();
             park_preflight_deadline_us_ = park_start_us_ + PREFLIGHT_WAIT_US;
             park_stable_count_ = 0;
@@ -906,7 +908,12 @@ servo_diagnostics::Status MotorInterface::RequestRegisterDiagnostics(uint8_t id,
 {
     using servo_diagnostics::Status;
     sequence = 0;
-    if (id < 11 || id > 17 || GetState() != MotorInterfaceState::DISARMED || !IsTorqueOffVerified())
+    if (id < 11 || id > 17) return Status::NOT_ALLOWED;
+    const auto state = GetState();
+    if (state == MotorInterfaceState::HOMING || state == MotorInterfaceState::PARKING)
+        return Status::BUSY; // Never borrow a motion-stage UART slot.
+    if (!((state == MotorInterfaceState::DISARMED && IsTorqueOffVerified()) ||
+          state == MotorInterfaceState::ARMED || state == MotorInterfaceState::ERROR))
         return Status::NOT_ALLOWED;
     if (servo_request_.load() != ServoRequest::NONE) return Status::BUSY;
     bool expected = false;
@@ -923,14 +930,31 @@ servo_diagnostics::Status MotorInterface::RequestRegisterDiagnostics(uint8_t id,
 bool MotorInterface::ProcessRegisterDiagnostics()
 {
     using servo_diagnostics::Status;
+    // ERROR normally has no communication pump. Finish only the existing RX
+    // recovery drain after a failed diagnostic; never resume control/feedback IO.
+    if (state_ == MotorInterfaceState::ERROR && comm_state_ == MotorCommState::RX_RECOVERY &&
+        parameter_fsm_.GetResult() != ST3215ParameterFSM::Result::BUSY) {
+        CommRxRecovery();
+        // HandleCommunicationFailure deliberately does nothing in ERROR.
+        // The existing drain has completed; release only its UART slot,
+        // retaining ERROR/output inhibition and all safety flags.
+        if (comm_state_ == MotorCommState::RX_RECOVERY &&
+            esp_timer_get_time() - rx_recovery_start_us_ >= RX_RECOVERY_US) {
+            ResetReceive();
+            ChangeCommState(MotorCommState::IDLE);
+        }
+        return true;
+    }
     const uint8_t id = register_diagnostic_request_.exchange(0);
-    const bool allowed = state_ == MotorInterfaceState::DISARMED && torque_off_verified_;
+    const bool moving = state_ == MotorInterfaceState::HOMING || state_ == MotorInterfaceState::PARKING;
+    const bool allowed = (state_ == MotorInterfaceState::DISARMED && torque_off_verified_) ||
+        state_ == MotorInterfaceState::ARMED || state_ == MotorInterfaceState::ERROR;
     if (id) {
         auto pending = GetRegisterDiagnostics();
         if (!allowed || arm_preview_pending_ || servo_request_.load() != ServoRequest::NONE ||
             comm_state_ != MotorCommState::IDLE || parameter_fsm_.GetResult() == ST3215ParameterFSM::Result::BUSY) {
-            pending.status = allowed ? Status::BUSY : Status::NOT_ALLOWED;
-            pending.reason = allowed ? "UART_OR_CONTROL_BUSY" : "STATE_OR_TORQUE_NOT_ALLOWED";
+            pending.status = (allowed || moving) ? Status::BUSY : Status::NOT_ALLOWED;
+            pending.reason = (allowed || moving) ? "UART_OR_CONTROL_BUSY" : "STATE_OR_TORQUE_NOT_ALLOWED";
             pending.completed_us = esp_timer_get_time();
             register_diagnostic_snapshot_.Write(pending);
             register_diagnostic_busy_.store(false);
@@ -1273,14 +1297,14 @@ void MotorInterface::StateArming()
 bool MotorInterface::IsParkStageServo(size_t index) const
 {
     // Move in stages rather than sweeping all joints together:
-    // base + driving shoulder, then elbow, wrist, roll, gripper.
+    // base + driving shoulder, then wrist, roll, gripper, and elbow last.
     switch (park_stage_)
     {
-        case 0: return index == 0 || index == 1;
-        case 1: return index == 3;
-        case 2: return index == 4;
-        case 3: return index == 5;
-        case 4: return index == 6;
+        case 0: return index == 0 || index == 1 || index == 2;
+        case 1: return index == 4;
+        case 2: return index == 5;
+        case 3: return index == 6;
+        case 4: return index == 3;
         default: return false;
     }
 }
@@ -1391,6 +1415,7 @@ void MotorInterface::StateArmed()
             }
             hold_test_target_snapshot_.Write(hold_command_);
             hold_test_stable_cycles_ = 0;
+            ResetPositionSettlement();
             hold_test_status_.store(HoldTestStatus::CAPTURED);
             ESP_LOGI(TAG, "In-place HOLD test captured current pose");
             return;
@@ -1468,10 +1493,33 @@ void MotorInterface::StateParking()
         EnterError();
         return;
     }
-    if (park_phase_ == ParkPhase::RELEASE_SHOULDER)
+    if (park_phase_ == ParkPhase::PREPARE)
     {
-        // Verify all servos are fresh and the mechanically coupled shoulder
-        // agrees before releasing torque from driven motor ID13.
+        // Parameter READs share ServoTask ownership; drain feedback first.
+        if (comm_state_ != MotorCommState::IDLE)
+        {
+            UpdateCommunicationError();
+            ProcessCommunicationFSM();
+            return;
+        }
+        if (park_torque_verified_ < 2)
+        {
+            if (!park_goal_busy_)
+            {
+                if (parameter_fsm_.VerifyTorqueEnable(12 + park_torque_verified_, true) != ESP_OK)
+                { EnterError(); return; }
+                park_goal_busy_ = true;
+            }
+            const auto result = parameter_fsm_.Poll();
+            if (result == ST3215ParameterFSM::Result::FAILED)
+            { EnterError(); return; }
+            if (result == ST3215ParameterFSM::Result::SUCCESS)
+            {
+                park_goal_busy_ = false;
+                ++park_torque_verified_;
+            }
+            return;
+        }
         if (!park_command_initialized_)
         {
             MotorFeedbackFrame preflight{};
@@ -1495,137 +1543,52 @@ void MotorInterface::StateParking()
                 static_cast<int32_t>(preflight.motors[1].position) +
                 static_cast<int32_t>(preflight.motors[2].position);
             if (std::abs(shoulder_sum - 4094) >
-                PARK_SHOULDER_COUPLING_TOLERANCE)
+                HOME_PARK_STEP_COUNTS)
             {
-                ESP_LOGE(TAG, "Park aborted: shoulder coupling mismatch");
+                ESP_LOGE(TAG, "Park aborted: initial shoulder correction exceeds one ramp step");
                 EnterError();
                 return;
+            }
+            for (size_t i : {size_t{1}, size_t{2}})
+            {
+                if (preflight.motors[i].position < 0 || preflight.motors[i].position > 4095 ||
+                    std::abs(static_cast<int32_t>(preflight.motors[i].velocity)) > position_settlement::SETTLE_VELOCITY_LIMIT)
+                { EnterError(); return; }
             }
             for (size_t i = 0; i < MOTOR_COUNT; ++i)
                 park_command_.motors[i].target_position =
                     preflight.motors[i].position;
+            // Keep ID12 captured; ID13 correction is bounded to one 5-count step.
+            park_command_.motors[2].target_position =
+                4094 - park_command_.motors[1].target_position;
+            if (park_command_.motors[2].target_position < 0 ||
+                park_command_.motors[2].target_position > 4095)
+            { EnterError(); return; }
+            park_seed_pending_ = true;
             park_command_initialized_ = true;
         }
-        if (PollParkShoulder(false))
-        {
-            park_phase_ = ParkPhase::MOVE;
-            ChangeCommState(MotorCommState::IDLE);
-            last_comm_cycle_us_ = 0;
-        }
+        park_phase_ = ParkPhase::MOVE;
+        last_comm_cycle_us_ = 0;
         return;
     }
     if (park_phase_ == ParkPhase::MOVE)
     {
-        if (park_stable_count_ >= 10 && comm_state_ == MotorCommState::IDLE)
+        if (position_settled_ && ValidateFeedback(cycle_feedback_, esp_timer_get_time()) &&
+            comm_state_ == MotorCommState::IDLE)
         {
             park_stable_count_ = 0;
+            ResetPositionSettlement();
             if (park_stage_ < 4)
             {
                 ++park_stage_;
                 return;
             }
-            park_phase_ = ParkPhase::SET_SHOULDER_GOAL;
-            park_goal_busy_ = false;
+            ChangeState(MotorInterfaceState::DISARMING);
             return;
         }
         UpdateCommunicationError();
         ProcessCommunicationFSM();
         return;
-    }
-    if (park_phase_ == ParkPhase::SET_SHOULDER_GOAL)
-    {
-        // Re-load ID13 goal from its actual released position BEFORE
-        // re-enabling torque, or an old goal can cause a sudden jump.
-        if (!park_goal_busy_)
-        {
-            SharedSnapshotFrame<MotorFeedbackFrame> feedback{};
-            if (!feedback_snapshot_.Read(feedback) ||
-                !ValidateFeedback(feedback.data, esp_timer_get_time()))
-            {
-                ESP_LOGE(TAG, "Park ID13 restore aborted: stale feedback");
-                EnterError();
-                return;
-            }
-            const auto pos = feedback.data.motors[2].position;
-            if (pos < 0 || pos > 4095)
-            {
-                EnterError();
-                return;
-            }
-            park_shoulder_hold_count_ = static_cast<uint16_t>(pos);
-            if (parameter_fsm_.SetGoalPosition(13, park_shoulder_hold_count_) != ESP_OK)
-            {
-                EnterError();
-                return;
-            }
-            park_goal_busy_ = true;
-        }
-        const auto result = parameter_fsm_.Poll();
-        if (result == ST3215ParameterFSM::Result::FAILED)
-        {
-            EnterError();
-            return;
-        }
-        if (result == ST3215ParameterFSM::Result::SUCCESS)
-        {
-            park_goal_busy_ = false;
-            park_phase_ = ParkPhase::VERIFY_SHOULDER_GOAL;
-        }
-        return;
-    }
-    if (park_phase_ == ParkPhase::VERIFY_SHOULDER_GOAL)
-    {
-        if (!park_goal_busy_)
-        {
-            if (parameter_fsm_.VerifyGoalPosition(13, park_shoulder_hold_count_) != ESP_OK)
-            {
-                EnterError();
-                return;
-            }
-            park_goal_busy_ = true;
-        }
-        const auto result = parameter_fsm_.Poll();
-        if (result == ST3215ParameterFSM::Result::FAILED)
-        {
-            ESP_LOGE(TAG, "Park ID13 restore aborted: goal position mismatch");
-            EnterError();
-            return;
-        }
-        if (result == ST3215ParameterFSM::Result::SUCCESS)
-        {
-            park_goal_busy_ = false;
-            park_phase_ = ParkPhase::VERIFY_SHOULDER_POSITION;
-        }
-        return;
-    }
-    if (park_phase_ == ParkPhase::VERIFY_SHOULDER_POSITION)
-    {
-        if (!park_goal_busy_)
-        {
-            if (parameter_fsm_.VerifyPresentPosition(13, park_shoulder_hold_count_) != ESP_OK)
-            {
-                EnterError();
-                return;
-            }
-            park_goal_busy_ = true;
-        }
-        const auto result = parameter_fsm_.Poll();
-        if (result == ST3215ParameterFSM::Result::FAILED)
-        {
-            ESP_LOGE(TAG, "Park ID13 restore aborted: present pose drift");
-            EnterError();
-            return;
-        }
-        if (result == ST3215ParameterFSM::Result::SUCCESS)
-        {
-            park_goal_busy_ = false;
-            park_phase_ = ParkPhase::RESTORE_SHOULDER;
-        }
-        return;
-    }
-    if (PollParkShoulder(true))
-    {
-        ChangeState(MotorInterfaceState::DISARMING);
     }
 #else
     EnterError();
@@ -1877,9 +1840,11 @@ void MotorInterface::StateHoming()
         home_phase_ == HomePhase::MOVE_SHOULDER ||
         home_phase_ == HomePhase::MOVE_REST)
     {
-        if (home_stable_count_ >= 10 && comm_state_ == MotorCommState::IDLE)
+        if (position_settled_ && ValidateFeedback(cycle_feedback_, esp_timer_get_time()) &&
+            comm_state_ == MotorCommState::IDLE)
         {
             home_stable_count_ = 0;
+            ResetPositionSettlement();
             if (home_phase_ == HomePhase::MOVE_BASE)
             {
                 if (home_scope_active_ == HomeScope::BASE_ONLY)
@@ -1945,7 +1910,8 @@ void MotorInterface::StateHoming()
                     const int32_t pos = snapshot.data.motors[i].position;
                     const int32_t vel = snapshot.data.motors[i].velocity;
                     const int32_t allowed_error =
-                        i == 2 ? HOME_ID13_REFERENCE_TOLERANCE : 10;
+                        i == 2 ? HOME_ID13_REFERENCE_TOLERANCE :
+                            position_settlement::POSITION_TOLERANCE;
                     if (!home_safety::CheckRawJointLimit(i, pos) ||
                         std::abs(pos - HOME_REFERENCE_RAW[i]) > allowed_error ||
                         std::abs(vel) > 50)
@@ -2377,6 +2343,15 @@ void MotorInterface::CommProcess()
         return;
     }
 
+    // Entry feedback acquisition must never emit goals before torque/alignment checks.
+    if (state_ == MotorInterfaceState::PARKING && park_phase_ != ParkPhase::MOVE)
+    {
+        output_inhibit_ = true;
+        command_valid_ = false;
+        ChangeCommState(MotorCommState::COMPLETE);
+        return;
+    }
+
     // Operator HOME-hold abort: do not send another moving HOME target.
     // CommComplete will publish the complete feedback and StateHoming will
     // capture a hold goal at the next idle ServoTask iteration.
@@ -2480,7 +2455,7 @@ void MotorInterface::CommProcess()
                     const int32_t last = home_command_.motors[i].target_position;
                     const int32_t step = std::clamp(
                         static_cast<int32_t>(HOME_GOALS[i]) - last,
-                        -PARK_STEP_COUNTS, PARK_STEP_COUNTS);
+                        -HOME_PARK_STEP_COUNTS, HOME_PARK_STEP_COUNTS);
                     const int32_t next = last + step;
                     if (!home_safety::CheckRawJointLimit(i, next))
                     {
@@ -2504,21 +2479,21 @@ void MotorInterface::CommProcess()
             EnterError();
             return;
         }
-        // ID13 torque has deliberately been released during vendor PARK.
-        // The normal paired-servo position relationship applies while both
-        // shoulder servos are engaged, not during this release window.
-        // Keep position/velocity feedback and tracking-error checks below;
-        // the actual passive ID13 trajectory requires hardware validation
-        // before re-enabling the vendor PARK feature flag.
         const int32_t shoulder_sum =
             static_cast<int32_t>(cycle_feedback_.motors[1].position) +
             static_cast<int32_t>(cycle_feedback_.motors[2].position);
+        if (std::abs(shoulder_sum - 4094) > PARK_SHOULDER_COUPLING_TOLERANCE)
+        {
+            ESP_LOGE(TAG, "Park aborted: dual shoulder coupling mismatch");
+            EnterError();
+            return;
+        }
         static int64_t last_shoulder_log_us = 0;
         if (now_us - last_shoulder_log_us >= 250000)
         {
             last_shoulder_log_us = now_us;
             ESP_LOGI(TAG,
-                "PARK shoulder released: id12=%d id13=%d sum_error=%ld stage=%u",
+                "PARK shoulder dual: id12=%d id13=%d sum_error=%ld stage=%u",
                 static_cast<int>(cycle_feedback_.motors[1].position),
                 static_cast<int>(cycle_feedback_.motors[2].position),
                 static_cast<long>(shoulder_sum - 4094),
@@ -2530,7 +2505,10 @@ void MotorInterface::CommProcess()
             const int32_t tracking_error =
                 static_cast<int32_t>(park_command_.motors[i].target_position) -
                 static_cast<int32_t>(cycle_feedback_.motors[i].position);
-            if (std::abs(tracking_error) > PARK_MAX_TRACKING_ERROR)
+            if (cycle_feedback_.motors[i].position < 0 || cycle_feedback_.motors[i].position > 4095 ||
+                std::abs(tracking_error) > PARK_MAX_TRACKING_ERROR ||
+                (park_seed_pending_ && (i == 1 || i == 2) &&
+                 std::abs(tracking_error) > HOME_PARK_STEP_COUNTS))
             {
                 ESP_LOGE(TAG, "Park aborted: servo id=%u tracking error=%ld",
                          static_cast<unsigned>(motors_[i].GetID()),
@@ -2539,20 +2517,28 @@ void MotorInterface::CommProcess()
                 return;
             }
         }
+        if (park_seed_pending_)
+        {
+            // First packet contains the bounded capture, never capture + ramp.
+            park_seed_pending_ = false;
+            park_last_goal_us_ = now_us;
+        }
         if (now_us - park_last_goal_us_ >= PARK_GOAL_PERIOD_US)
         {
             park_last_goal_us_ = now_us;
             for (size_t i = 0; i < MOTOR_COUNT; ++i)
             {
-                if (PARK_GOALS[i] < 0 || !IsParkStageServo(i)) continue; // staged parking
+                if (i == 2 || PARK_GOALS[i] < 0 || !IsParkStageServo(i)) continue; // ID13 derived below
                 const int32_t last = park_command_.motors[i].target_position;
                 const int32_t step = std::clamp(
                     static_cast<int32_t>(PARK_GOALS[i]) - last,
-                    -PARK_STEP_COUNTS, PARK_STEP_COUNTS);
+                    -HOME_PARK_STEP_COUNTS, HOME_PARK_STEP_COUNTS);
                 park_command_.motors[i].target_position =
                     static_cast<int16_t>(last + step);
             }
         }
+        park_command_.motors[2].target_position =
+            4094 - park_command_.motors[1].target_position;
         cycle_command_ = park_command_;
     }
     else
@@ -2732,13 +2718,10 @@ esp_err_t MotorInterface::SendSyncPosition(
     size_t servo_count = 0;
     for (size_t i = 0; i < MOTOR_COUNT; ++i)
     {
-        // Factory PARK releases ID13 while ID12 drives the coupled shoulder.
-        // Do not overwrite ID13's goal during this torque-off MOVE phase.
-        if (((state_ == MotorInterfaceState::PARKING &&
-            park_phase_ == ParkPhase::MOVE) ||
-            (state_ == MotorInterfaceState::HOMING &&
+        // Only HOME retains the passive ID13 alignment procedure.
+        if ((state_ == MotorInterfaceState::HOMING &&
             (home_phase_ == HomePhase::MOVE_SHOULDER ||
-             home_phase_ == HomePhase::SETTLE_SHOULDER))) &&
+             home_phase_ == HomePhase::SETTLE_SHOULDER)) &&
             motors_[i].GetID() == 13)
             continue;
 
@@ -2782,12 +2765,18 @@ esp_err_t MotorInterface::SendSyncPosition(
         return err;
 
     const esp_err_t sent = SendRequest(tx_buffer, tx_len, pdMS_TO_TICKS(2));
+    const int64_t tx_time = esp_timer_get_time();
+    for (size_t j = 0; j < servo_count; ++j)
+    {
+        const size_t i = ids[j] - 11;
+        position_settlement_.Transmitted(i, command.motors[i].target_position,
+                                         sent == ESP_OK, tx_time);
+    }
     if (state_ == MotorInterfaceState::HOMING || state_ == MotorInterfaceState::PARKING)
     {
         for (size_t j = 0; j < servo_count; ++j)
         {
             if (ids[j] != tracking::Recorder::SERVO_ID) continue;
-            const int64_t tx_time = esp_timer_get_time();
             portENTER_CRITICAL(&tracking_mux_);
             tracking_.Tx(command.motors[tracking::Recorder::SERVO_ID - 11].target_position,
                          sent == ESP_OK, tx_time);
@@ -2852,6 +2841,21 @@ void MotorInterface::CommSyncWrite()
     ChangeCommState(MotorCommState::COMPLETE);
 }
 
+bool MotorInterface::EvaluatePositionSettlement(const MotorCommandFrame& goals, uint8_t mask)
+{
+    std::array<position_settlement::Sample, MOTOR_COUNT> samples{};
+    const int64_t now = esp_timer_get_time();
+    const bool valid = cycle_write_sent_ && ValidateFeedback(cycle_feedback_, now);
+    for (size_t i = 0; i < MOTOR_COUNT; ++i)
+    {
+        const auto& fb = cycle_feedback_.motors[i];
+        samples[i] = {goals.motors[i].target_position,
+                      cycle_command_.motors[i].target_position,
+                      fb.position, fb.velocity, fb.timestamp_us, valid && fb.valid};
+    }
+    return position_settlement_.Observe(samples, mask, now, FEEDBACK_TIMEOUT_US);
+}
+
 void MotorInterface::CommComplete()
 {
 #if MOTOR_PERF_LOG_ENABLE
@@ -2893,23 +2897,13 @@ void MotorInterface::CommComplete()
     {
         const HoldTestStatus status = hold_test_status_.load();
         if ((status == HoldTestStatus::CAPTURED ||
-             status == HoldTestStatus::WRITE_SENT) && cycle_write_sent_)
+             status == HoldTestStatus::WRITE_SENT ||
+             status == HoldTestStatus::FEEDBACK_STABLE))
         {
-            bool stable = true;
-            for (size_t i = 0; i < MOTOR_COUNT; ++i)
-            {
-                const int32_t diff =
-                    static_cast<int32_t>(hold_command_.motors[i].target_position) -
-                    static_cast<int32_t>(cycle_feedback_.motors[i].position);
-                const int32_t vel = cycle_feedback_.motors[i].velocity;
-                if (std::abs(diff) > 10 || std::abs(vel) > 50)
-                { stable = false; break; }
-            }
-            hold_test_stable_cycles_ = stable ?
-                static_cast<uint8_t>(std::min<int>(hold_test_stable_cycles_ + 1, 10)) : 0;
-            hold_test_status_.store(
-                hold_test_stable_cycles_ >= 10 ?
-                    HoldTestStatus::FEEDBACK_STABLE : HoldTestStatus::WRITE_SENT);
+            position_settled_ = EvaluatePositionSettlement(hold_command_, 0x7f);
+            hold_test_stable_cycles_ = position_settlement_.Count();
+            hold_test_status_.store(position_settled_ ?
+                HoldTestStatus::FEEDBACK_STABLE : HoldTestStatus::WRITE_SENT);
         }
     }
 
@@ -2920,36 +2914,31 @@ void MotorInterface::CommComplete()
             home_phase_ == HomePhase::MOVE_REST;
         if (moving)
         {
-            bool stable = true;
+            MotorCommandFrame goals{};
+            uint8_t mask = 0;
             for (size_t i = 0; i < MOTOR_COUNT; ++i)
             {
                 if (HOME_GOALS[i] < 0 || !IsHomeStageServo(i)) continue;
-                const int32_t diff = HOME_GOALS[i] - cycle_feedback_.motors[i].position;
-                const int32_t vel = cycle_feedback_.motors[i].velocity;
-                if (diff < -10 || diff > 10 || vel < -50 || vel > 50)
-                { stable = false; break; }
+                goals.motors[i].target_position = HOME_GOALS[i];
+                mask |= 1u << i;
             }
-            home_stable_count_ = stable ?
-                static_cast<uint8_t>(std::min<int>(home_stable_count_ + 1, 10)) : 0;
+            position_settled_ = EvaluatePositionSettlement(goals, mask);
+            home_stable_count_ = position_settlement_.Count();
         }
     }
     if (state_ == MotorInterfaceState::PARKING &&
         park_phase_ == ParkPhase::MOVE)
     {
-        bool stable = true;
+        MotorCommandFrame goals{};
+        uint8_t mask = 0;
         for (size_t i = 0; i < MOTOR_COUNT; ++i)
         {
             if (PARK_GOALS[i] < 0 || !IsParkStageServo(i)) continue;
-            const int32_t diff = PARK_GOALS[i] - cycle_feedback_.motors[i].position;
-            const int32_t vel = cycle_feedback_.motors[i].velocity;
-            if (diff < -15 || diff > 15 || vel < -50 || vel > 50)
-            {
-                stable = false;
-                break;
-            }
+            goals.motors[i].target_position = PARK_GOALS[i];
+            mask |= 1u << i;
         }
-        park_stable_count_ = stable ?
-            static_cast<uint8_t>(std::min<int>(park_stable_count_ + 1, 10)) : 0;
+        position_settled_ = EvaluatePositionSettlement(goals, mask);
+        park_stable_count_ = position_settlement_.Count();
     }
 #endif
 

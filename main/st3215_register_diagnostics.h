@@ -5,7 +5,7 @@
 #include <cstdarg>
 
 namespace servo_diagnostics {
-inline constexpr size_t JSON_CAPACITY = 2304;
+inline constexpr size_t JSON_CAPACITY = 3072;
 enum class Status : uint8_t { IDLE, ACCEPTED, BUSY, COMPLETE, FAILED, NOT_ALLOWED };
 inline const char* Name(Status s) {
     switch(s) {

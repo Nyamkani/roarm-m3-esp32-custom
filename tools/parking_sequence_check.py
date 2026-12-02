@@ -34,31 +34,51 @@ def main() -> None:
     assert "!IsParkStageServo(i)" in move
     assert "!IsParkStageServo(i)" in completion
     constants = []
-    for name in ("PARK_ELBOW_OFFSET", "PARK_GOALS", "PARK_STEP_COUNTS"):
+    for name in ("PARK_ELBOW_OFFSET", "PARK_GOALS", "HOME_GOALS", "HOME_PARK_STEP_COUNTS"):
         match = re.search(r"static constexpr [^;]*\b" + name + r"\b[^;]*;", header)
         assert match, name
         constants.append(match.group())
     harness = r'''
+#include "position_settlement.h"
+#include "home_safety_config.h"
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+int64_t clock_us=10000;
+int64_t esp_timer_get_time() { return clock_us; }
 struct MotorInterface {
     static constexpr size_t MOTOR_COUNT = 7;
     CONSTANTS
-    struct Motor { int target_position = 0, position = 0, velocity = 0; };
-    struct Frame { Motor motors[7]; } park_command_, cycle_feedback_;
+    struct Motor { int target_position = 0, position = 0, velocity = 0; int64_t timestamp_us=0; bool valid=true; };
+    struct MotorCommandFrame { Motor motors[7]; } park_command_, cycle_feedback_, cycle_command_;
+    position_settlement::Observer position_settlement_;
+    bool position_settled_=false, cycle_write_sent_=true;
+    static constexpr int64_t FEEDBACK_TIMEOUT_US=30000;
+    bool ValidateFeedback(const MotorCommandFrame&, int64_t) { return true; }
+    bool EvaluatePositionSettlement(const MotorCommandFrame& goals, uint8_t mask) EVALUATE
     uint8_t park_stage_ = 0, park_stable_count_ = 0;
     int64_t park_last_goal_us_ = 0, now_us = 10000;
     bool IsParkStageServo(size_t index) const SELECTOR
-    void Move() MOVE
+    void Move() { MOVE park_command_.motors[2].target_position=4094-park_command_.motors[1].target_position; }
     void Complete() COMPLETION
+    enum class HomePhase { MOVE_BASE, MOVE_SHOULDER, MOVE_REST };
+    HomePhase home_phase_=HomePhase::MOVE_REST;
+    unsigned home_stage_=0;
+    MotorCommandFrame home_command_;
+    int64_t home_last_goal_us_=0;
+    bool error=false;
+    bool TryEnterHomeFaultHold(const MotorCommandFrame&) { return false; }
+    void EnterError() { error=true; }
+    bool IsHomeStageServo(size_t index) const HOME_SELECTOR
+    void MoveHome() HOME_MOVE
 };
 int main() {
-    // Bitmasks of physical servo indices ID11..17; ID13 is never driven.
-    const unsigned expected[] = {0x03, 0x08, 0x10, 0x20, 0x40};
+    // Bitmasks of physical servo indices ID11..17; ID12/13 are driven together.
+    const unsigned expected[] = {0x07, 0x10, 0x20, 0x40, 0x08};
     MotorInterface m;
+    static_assert(MotorInterface::HOME_PARK_STEP_COUNTS == 5);
     for (unsigned stage = 0; stage < 5; ++stage) {
         m.park_stage_ = stage;
         for (size_t i = 0; i < 7; ++i) {
@@ -70,40 +90,74 @@ int main() {
         m.Move();
         for (size_t i = 0; i < 7; ++i) {
             assert(m.park_command_.motors[i].target_position ==
-                   ((expected[stage] & (1u << i)) ? m.PARK_STEP_COUNTS : 0));
-            // Only a selected joint's position/velocity blocks stage completion.
-            m.cycle_feedback_.motors[i].position += 16;
-            m.park_stable_count_ = 0;
-            m.Complete();
-            assert(m.park_stable_count_ == ((expected[stage] & (1u << i)) ? 0 : 1));
-            m.cycle_feedback_.motors[i].position -= 16;
-            m.cycle_feedback_.motors[i].velocity = 51;
-            m.park_stable_count_ = 0;
-            m.Complete();
-            assert(m.park_stable_count_ == ((expected[stage] & (1u << i)) ? 0 : 1));
-            m.cycle_feedback_.motors[i].velocity = 0;
+                   (i == 2 ? 4094 - m.park_command_.motors[1].target_position :
+                   ((expected[stage] & (1u << i)) ? m.HOME_PARK_STEP_COUNTS : 0)));
         }
-        m.park_stable_count_ = 0;
-        for (int sample = 0; sample < 10; ++sample) m.Complete();
-        assert(m.park_stable_count_ == 10);
+        m.position_settlement_.Reset();
+        for (size_t i=0;i<7;++i) {
+            m.cycle_command_.motors[i].target_position=m.PARK_GOALS[i];
+            m.position_settlement_.Transmitted(i,m.PARK_GOALS[i],true,clock_us);
+        }
+        for (int sample=0;sample<22;++sample) {
+            clock_us+=10000;
+            for(auto& fb:m.cycle_feedback_.motors) fb.timestamp_us=clock_us;
+            m.Complete();
+            assert(m.position_settled_==(sample>=20));
+        }
+        for(size_t i=0;i<7;++i) {
+            m.cycle_feedback_.motors[i].velocity=51;
+            clock_us+=10000;
+            for(auto& fb:m.cycle_feedback_.motors) fb.timestamp_us=clock_us;
+            m.Complete();
+            if(expected[stage] & (1u<<i)) assert(!m.position_settled_);
+            m.cycle_feedback_.motors[i].velocity=0;
+            m.cycle_feedback_.motors[i].position+=11;
+            clock_us+=10000;
+            for(auto& fb:m.cycle_feedback_.motors) fb.timestamp_us=clock_us;
+            m.Complete();
+            if(expected[stage] & (1u<<i)) assert(!m.position_settled_);
+            m.cycle_feedback_.motors[i].position-=11;
+        }
     }
+    // Actual HOME ramp block: +/-5, final remainder, no overshoot, passive ID13 unchanged.
+    for(int delta : {-17,-3,3,17}) {
+        for(size_t i=0;i<7;++i) m.home_command_.motors[i].target_position=2000;
+        m.home_command_.motors[3].target_position=m.HOME_GOALS[3]+delta;
+        m.MoveHome();
+        assert(!m.error);
+        assert(m.home_command_.motors[3].target_position == m.HOME_GOALS[3]+delta-std::clamp(delta,-5,5));
+        for(size_t i=0;i<7;++i) if(i!=3) assert(m.home_command_.motors[i].target_position==2000);
+    }
+    // Preserve entry ID14 command through all preceding PARK stages.
+    for(size_t i=0;i<7;++i) m.park_command_.motors[i].target_position=2000;
+    for(unsigned stage=0;stage<4;++stage) {
+        m.park_stage_=stage;
+        for(unsigned j=0;j<300;++j) m.Move();
+        assert(m.park_command_.motors[3].target_position==2000);
+    }
+    for(unsigned i : {4u,5u,6u}) assert(m.park_command_.motors[i].target_position==m.PARK_GOALS[i]);
+    m.park_stage_=4; m.Move();
+    assert(m.park_command_.motors[3].target_position==2005);
     for (unsigned stage : {5u, 255u}) {
         m.park_stage_ = stage;
         for (size_t i = 0; i < 7; ++i) assert(!m.IsParkStageServo(i));
     }
-    std::cout << "PASS: Parking ID11+12 -> ID14 -> ID15 -> ID16 -> ID17; "
-                 "production movement/completion loops agree; ID13 excluded\n";
+    std::cout << "PASS: Parking ID11+12+13 -> ID15 -> ID16 -> ID17 -> ID14; "
+                 "production movement/completion loops agree; ID13 paired\n";
 }
 '''
     for key, value in (("CONSTANTS", "\n".join(constants)), ("SELECTOR", selector),
-                       ("MOVE", move), ("COMPLETION", completion)):
-        harness = harness.replace(key, value)
+                       ("MOVE", move), ("COMPLETION", completion),
+                       ("HOME_SELECTOR", block(source, "bool MotorInterface::IsHomeStageServo(")),
+                       ("HOME_MOVE", block(source, "if (moving && now_us - home_last_goal_us_ >= PARK_GOAL_PERIOD_US)")),
+                       ("EVALUATE", block(source, "bool MotorInterface::EvaluatePositionSettlement("))):
+        harness = re.sub(r'\b' + key + r'\b', lambda _: value, harness)
     with tempfile.TemporaryDirectory(prefix="parking-test-") as directory:
         cpp = Path(directory) / "parking.cpp"
         binary = Path(directory) / "parking"
         cpp.write_text(harness)
         subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                        str(cpp), "-o", str(binary)], check=True)
+                        "-I", str(ROOT/"main"), str(cpp), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 
 

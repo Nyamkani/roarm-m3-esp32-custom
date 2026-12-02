@@ -17,6 +17,7 @@ from app.widgets.command_panel import CommandPanel
 from app.widgets.connection_panel import ConnectionPanel
 from app.widgets.log_panel import LogPanel
 from app.widgets.servo_panel import ServoPanel
+from app.widgets.register_panel import RegisterPanel
 from app.widgets.status_panel import StatusPanel
 from app.widgets.pose_view import PoseView
 from app.manual_control import ApprovedAction, ManualController
@@ -50,6 +51,10 @@ class MainWindow(QMainWindow):
         self.manual.layout().insertWidget(0, self.safety)
         self.fault_panel = FaultPanel()
         self.servo = ServoPanel()
+        self.registers = RegisterPanel()
+        self.servo.layout().addWidget(self.registers)
+        self.registers.read_requested.connect(self.start_register_read)
+        self.registers.refresh_requested.connect(self.reconcile_status)
         self.pose = PoseView()
         self.tracking = TrackingPanel()
         self.tracking.export_finished.connect(lambda: self.close() if self.closing else None)
@@ -151,6 +156,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def disconnect_port(self) -> None:
+        self.registers.model.stop("연결이 끊어져 이전 결과를 보존했습니다.")
         self.control.connection(False, time.monotonic())
         self.faults.connection(False)
         self.stop_diagnostics()
@@ -178,10 +184,12 @@ class MainWindow(QMainWindow):
         self.connection.status.setText(message)
         self.log.append("CONNECTION", message)
         if not self.connected:
+            self.registers.model.stop("연결이 끊어져 이전 결과를 보존했습니다.")
             self.stop_diagnostics()
             self.status.reset("연결 해제")
             self.servo.invalidate("DISCONNECTED")
             self.pose.invalidate("DISCONNECTED")
+        self.registers.refresh(self.control, time.monotonic())
 
     @Slot()
     def worker_finished(self) -> None:
@@ -195,7 +203,7 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def send_command(self, text: str, internal: bool = False, best_effort: bool = False) -> bool:
         try:
-            command, wire = encode_command(text)
+            command, wire = encode_command(text, register_access=internal)
             if not self.connected or self.worker is None:
                 raise ValueError("연결되지 않았습니다")
             if self.busy:
@@ -240,7 +248,9 @@ class MainWindow(QMainWindow):
         if not self.connected:
             return
         self.control.response(data, time.monotonic() if received_at is None else received_at)
-        self.status.update_response(data)
+        self.registers.model.response(data, self.control, time.monotonic() if received_at is None else received_at)
+        if data["T"] != 233:
+            self.status.update_response(data)
         new_fault = self.faults.response(data)
         if self.diagnostics.response(data):
             self.log.append("HOME_DIAGNOSTIC", json.dumps(self.diagnostics.report, ensure_ascii=False))
@@ -269,6 +279,9 @@ class MainWindow(QMainWindow):
     @Slot(str, str)
     def handle_log(self, kind: str, text: str) -> None:
         self.log.append(kind, text)
+        if kind == "ESP-IDF" and any(marker in text for marker in ("rst:0x", "ESP-ROM:", "boot: ESP-IDF")):
+            self.registers.model.stop("재부팅 의심 — 이전 결과 보존, T211 재확인 필요")
+            self.control.status_at = None
         self.diagnostics.log(kind, text)
         self.faults.log(kind, text)
 
@@ -277,6 +290,7 @@ class MainWindow(QMainWindow):
             self.log.append("HOME_DIAGNOSTIC", json.dumps(self.diagnostics.report, ensure_ascii=False))
         s = self.control.status
         self.pose.fsm_text = f"FSM: {s.get('state', 'UNKNOWN')} / {s.get('operation', 'UNKNOWN')} / {s.get('home_phase', 'UNKNOWN')} / stage={self.control.home.get('home_stage', 'UNKNOWN')} (last T229) / T211 {'FRESH' if self.control.fresh(now) else 'STALE'}; ERROR phase may be historical"
+        self.registers.refresh(self.control, now)
         self.manual.refresh(self.control, now)
         self.faults.terminal(self.control)
         self.safety.refresh(self.control, now)
@@ -293,10 +307,12 @@ class MainWindow(QMainWindow):
         self.servo.refresh_age()
         self.pose.refresh_age()
         now = time.monotonic()
+        if self.registers.model.active and now >= self.registers.model.deadline:
+            self.registers.model.stop("조회 시간 초과 — 이전 결과 보존, 자동 재시도 없음")
         self.control.check_timeout(now)  # Operation timeout does not close a healthy UART.
         self.tracking.pause.setText('T232 신규 조회 일시 정지: Manual Control / 상태 동기화 우선'
             if (self.control.active and self.control.phase != 'RUNNING') or self.control.sync_phase != 'IDLE' else
-            '우선순위: 제어 → FSM/오류 진단 → Auto T211/T221 → T232')
+            '우선순위: 제어 → FSM/상태 T211/T221 → T233 → T232')
         # An outstanding UART read/ACK still owns busy until Worker idle/failure.
         # Never clear transport ownership just because an operation ended.
         self.refresh_control_status(now)
@@ -350,7 +366,25 @@ class MainWindow(QMainWindow):
                 self.send_command('{"T":%d}' % command)
                 self.next_poll[command] = now + max(1.0, self.command.period.currentData()/1000)
                 return
+        if self.schedule_registers(now):
+            return
         self.schedule_tracking(now)
+
+    def schedule_registers(self, now: float) -> bool:
+        request = self.registers.model.request(self.control, now)
+        if request is not None:
+            if not self.send_command(json.dumps(request), internal=True, best_effort=True):
+                self.registers.model.stop("요청 등록 실패 — 자동 재시도 없음")
+            return True
+        return self.registers.model.active
+
+    @Slot(int)
+    def start_register_read(self, servo_id: int) -> None:
+        try:
+            self.registers.model.start(servo_id, self.control, time.monotonic())
+        except ValueError as exc:
+            self.registers.model.message = str(exc)
+        self.registers.refresh(self.control, time.monotonic())
 
     def schedule_tracking(self, now: float) -> None:
         # Lowest-priority diagnostics, no independent transport/backlog. Only
@@ -382,6 +416,8 @@ class MainWindow(QMainWindow):
             # The action context reserves priority immediately. busy belongs to
             # the existing transaction and is NOT cleared, cancelled or bypassed.
             self.control.start(name, now)
+            if self.registers.model.active:
+                self.registers.model.stop("Manual Control 우선 — 진단 추적 중단; 이전 결과 보존")
             self.request_notice(f"접수: {name} / PRECHECK — " +
                                 ("기존 Serial request busy: 응답 완료 대기" if self.busy else "새 T211 사전검사 대기") +
                                 " / Auto polling 일시 정지")

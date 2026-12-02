@@ -49,6 +49,10 @@ void reset_uart() {
     memory.fill(0); memory[8]=1; memory[42]=0x6f; memory[43]=0x0b;
     memory[21]=32; memory[22]=8; memory[23]=4; memory[26]=1; memory[27]=2;
     memory[48]=0xe8; memory[49]=3;
+    memory[56]=0x7e; memory[57]=0x09; // present position 2430
+    memory[69]=0x23; memory[70]=0x81; // raw signed current bits retained
+    memory[60]=0x34; memory[61]=0x04; // load direction bit 10 retained
+    memory[62]=120; memory[65]=4;
 }
 void finish(ST3215ParameterFSM& fsm) {
     for(int i=0;i<100 && fsm.GetResult()==ST3215ParameterFSM::Result::BUSY;++i) { fsm.Poll(); now_us+=1000; }
@@ -93,6 +97,8 @@ int main() {
     for(int i=0;i<1000 && reader.Active();++i) { reader.Poll(f,now_us,true,true,false); now_us+=1000; }
     auto complete=reader.Get(); assert(complete.status==Status::COMPLETE && packets.size()==REGISTER_COUNT);
     assert(complete.values[1].raw==2927 && complete.values[2].raw==32);
+    assert(complete.values[17].raw==2430 && complete.values[18].raw==0x8123);
+    assert(complete.values[19].raw==0x434 && complete.values[20].raw==120 && complete.values[21].raw==4);
     for(const auto& v:complete.values) assert(v.valid && v.sampled_us>0 && v.sampled_us<=complete.completed_us);
     read_only(); char output[JSON_CAPACITY]; assert(Format(complete,output,sizeof(output))); std::cout<<output<<'\n';
     auto widest=complete; widest.id=253; widest.sequence=UINT32_MAX;

@@ -21,6 +21,7 @@ completion = block(source[source.index('void MotorInterface::CommComplete()'):],
                    'if (state_ == MotorInterfaceState::HOMING && home_command_initialized_)')
 harness = r'''
 #include "position_tracking.h"
+#include "position_settlement.h"
 #include <algorithm>
 #include <cassert>
 #include <iostream>
@@ -46,11 +47,17 @@ struct MotorInterface {
     static constexpr int HOME_GOALS[7] = {2043,1703,-1,2927,1549,2048,2046};
     static constexpr int PARK_GOALS[7] = {2047,1023,-1,3024,2047,2047,2047};
     HomePhase home_phase_=HomePhase::MOVE_REST;
-    int park_phase_=1, home_stage_=0, park_stage_=1;
+    int park_phase_=1, home_stage_=0, park_stage_=4;
     static constexpr size_t MOTOR_COUNT=7;
     struct Frame { Feedback motors[7]; } cycle_feedback_;
     bool home_command_initialized_=true, park_command_initialized_=true;
-    Command home_command_{}, park_command_{};
+    using MotorCommandFrame = Command;
+    Command home_command_{}, park_command_{}, cycle_command_{};
+    position_settlement::Observer position_settlement_;
+    bool position_settled_=false, cycle_write_sent_=true;
+    static constexpr int64_t FEEDBACK_TIMEOUT_US=30000;
+    bool ValidateFeedback(const Frame&,int64_t) { return true; }
+    bool EvaluatePositionSettlement(const MotorCommandFrame& goals,uint8_t mask) EVALUATE
     Motor motors_[7];
     uint8_t home_stable_count_=0, park_stable_count_=10, comm_state_=6;
     tracking::Reason tracking_reason_=tracking::Reason::NONE;
@@ -97,6 +104,7 @@ int main() {
     p.park_command_.motors[3].target_position=3024;
     p.RecordPositionTracking();
     assert(p.GetPositionTracking().sample.final_goal==3024);
+    assert(p.GetPositionTracking().sample.stage==4);
     assert(p.GetPositionTracking().sample.stable_count==10);
     p.state_=MotorInterfaceState::DISARMING;
     p.park_command_.motors[3].target_position=0;
@@ -125,8 +133,16 @@ int main() {
         const int i=stage+3;
         residual.cycle_feedback_.motors[i].position=residual.HOME_GOALS[i]+10;
         residual.cycle_feedback_.motors[i].velocity=50;
-        for (int j=0; j<10; ++j) residual.CompleteHome();
-        assert(residual.home_stable_count_==10);
+        residual.position_settlement_.Reset();
+        residual.cycle_command_.motors[i].target_position=residual.HOME_GOALS[i];
+        residual.position_settlement_.Transmitted(i,residual.HOME_GOALS[i],true,clock_us);
+        for (int j=0; j<21; ++j) {
+            clock_us+=10000;
+            residual.cycle_feedback_.motors[i].timestamp_us=clock_us;
+            residual.CompleteHome();
+            assert(residual.position_settled_==(j==20));
+        }
+        assert(residual.home_stable_count_==21);
         residual.cycle_feedback_.motors[i].position=residual.HOME_GOALS[i]+11;
         residual.CompleteHome(); assert(residual.home_stable_count_==0);
         residual.cycle_feedback_.motors[i].position=residual.HOME_GOALS[i]-11;
@@ -138,7 +154,7 @@ int main() {
     std::cout << "PASS production adapter: HOME/PARK, forced fault, post-hold isolation, "
                  "DISARMING failure, missing/stale feedback\n";
 }
-'''.replace('ADAPTER', adapter).replace('EXIT_HOOK', exit_hook).replace('SELECTOR', selector).replace('COMPLETION', completion)
+'''.replace('ADAPTER', adapter).replace('EXIT_HOOK', exit_hook).replace('SELECTOR', selector).replace('COMPLETION', completion).replace('EVALUATE', block(source, 'bool MotorInterface::EvaluatePositionSettlement('))
 with tempfile.TemporaryDirectory(prefix='tracking-integration-') as directory:
     cpp = Path(directory) / 'adapter.cpp'
     cpp.write_text(harness)

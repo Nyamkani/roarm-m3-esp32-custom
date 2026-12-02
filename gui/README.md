@@ -990,3 +990,73 @@ Fake Serial → SerialWorker → Qt 그래프 픽셀 및 CSV까지 검증합니�
 
 이번 통합 검증: GUI 단위/Mock/Worker/C++ 연동 **116개 통과**, Qt offscreen **10개 smoke suite 통과**.
 ESP-IDF 6.1 새 빌드 디렉터리 전체 빌드 및 기존 HOME/PARK 회귀 검사를 통과했습니다. 실물 검증은 미실시입니다.
+
+## T233 ST3215 Register Diagnostics
+
+Servo Feedback 영역 하단에 읽기 전용 Register Diagnostics를 제공합니다.
+PARK 완료 후 **Servo ID 11~17 선택(기본 ID14) → Register Read**로 사용합니다.
+연결된 최신 T211이 DISARMED / ARMED / ERROR 중 하나를 확인해야 버튼이
+활성화됩니다. DISARMED에서만 `torque_off_verified=true`가 추가로 필요합니다.
+ARMED/ERROR에서는 Torque OFF, feedback_valid, initialization_complete, move_allowed를
+READ 허용 조건으로 요구하지 않습니다. 이는 제어 명령 허용이나 ERROR 해제가 아닙니다. T211이 STALE이면 상단 T211 또는 `상태 갱신 (T211)`을 사용하세요.
+Register Read는 기존 캐시에 더해 새 T211 사전검사를 수행하며, 펌웨어가 최종
+UART/Parameter FSM 안전 조건을 검사합니다. HOMING/PARKING/FAULT_HOLD 및 그 외 상태에서는 보내지 않습니다.
+연결 불명확, T211 실패/STALE, 제어 작업 또는 상태 동기화 대기 중에도 비활성화합니다.
+
+요청은 `{"T":233,"id":14}`, 결과 조회는 `{"T":233}`입니다. 일반 JSON 입력으로는
+T233을 보낼 수 없습니다. 접수 ACCEPTED는 완료가 아니며, 같은 Servo ID/request_seq와
+펌웨어 시각을 확인해 결과를 추적합니다. 결과 조회 간격은 최소 500ms, 전체 대기는
+10초입니다. 자동 재접수/재시도는 없습니다. 실패 후 사용자가 Register Read를 다시
+선택해야 합니다. BUSY/active=true는 조회 진행 중, BUSY/active=false와
+UART_OR_CONTROL_BUSY는 UART/제어 작업으로 인한 접수 거절이며 서보 READ 실패가 아닙니다.
+
+단일 SerialWorker 및 단일 outstanding 요청을 유지합니다. 우선순위는
+Manual Control/안전 → FSM 및 일반 상태 조회 → T233 요청/결과 조회 → T232 다운로드입니다.
+이미 전송된 요청은 완료를 기다립니다. 새 제어 요청은 T233 추적을 중단하고 기존
+제어 사전검사를 진행합니다. 펌웨어에서 이미 접수한 진단을 취소하거나 재전송하지 않습니다.
+T232 부분 기록은 보존되며 진단 종료 후 스케줄링을 재개합니다.
+
+표는 실제 unsigned raw 값, 항목별 ESP 측정 시각(µs), 미측정 N/A/NOT_READ 및 실패 코드를
+표시합니다. `velocity_limit: UNSUPPORTED`는 정상적인 미지원 항목입니다.
+Goal Position은 **조회 시점의 레지스터값**이며 HOME/PARK 도중 또는 T232 당시 값이 아닙니다.
+COMPLETE는 지원 레지스터 전체 조회 성공, FAILED는 일부 값을 얻었어도 전체 실패입니다.
+연결 해제·통신 오류·부팅 로그·seq/ID/시각 불일치·전체 Timeout은 UNKNOWN으로 중단하고
+이전 결과를 현재 결과와 구분해 보존합니다. 부팅 로그가 없고 seq/시각까지 우연히 일치하는
+재부팅은 프로토콜에 boot/session ID가 없으므로 완전히 식별할 수 없습니다.
+
+자동 검증 (하드웨어 미사용):
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -q
+QT_QPA_PLATFORM=offscreen .venv/bin/python tests/register_gui_smoke.py
+```
+
+신규 단위 검사는 인코딩/입력 우회, ACCEPTED/COMPLETE/FAILED, 두 종류 BUSY,
+NOT_ALLOWED, seq 불일치, Timeout/연결 해제 보존, 중복 클릭, 상태/토크 제한을 다룹니다.
+Offscreen 검사는 실제 QThread + Fake Serial로 T211/T221 우선순위, 단일 T233 접수,
+결과 표 렌더링, T232 재개, Manual Control 우선 처리와 연결 해제를 검증합니다.
+실제 ESP32 레지스터값, 물리 동작, USB 재부팅/실제 통신 지연은 **NOT TESTED**입니다.
+
+이번 변경 검증 결과: GUI 단위/Worker/기존 C++ 연동 테스트 **129개 PASS**,
+Qt Offscreen 시나리오 **11개 PASS**(기존 10개 + T233 1개).
+펌웨어/T233 프로토콜 변경, 업로드, 실제 모터 구동, commit/push는 수행하지 않았습니다.
+
+
+### T233 ARMED/ERROR GUI 접근성 갱신
+
+ID12/ID13을 선택하고 Register Read를 누르면 새 T211 사전검사 후 해당 ID를 조회합니다.
+결과의 ID와 request_seq를 함께 확인하므로 다른 서보 응답을 현재 결과로 표시하지 않습니다.
+기존 500ms 결과 polling, 10초 전체 Timeout, 중복 접수 차단, 이전 결과 보존은 유지합니다.
+일반 JSON 입력의 T233 차단, T232/Manual Control의 권한과 우선순위는 변경하지 않았습니다.
+T233 WRITE, 자동 Servo OFF/Recovery는 추가하지 않았습니다.
+
+기존 표에 `present_position`, `present_current`, `present_load`, `present_voltage`,
+`servo_status`와 각 항목의 측정 시각/오류를 추가합니다. 값은 unsigned raw이며
+`servo_status`는 bitmask입니다. 부하 값은 힘 측정값으로 해석하지 않습니다.
+구형 firmware에서 추가 필드가 없으면 N/A(NOT_READ)로 표시합니다.
+필드를 제공한 경우 raw 값/측정 시각/실패 코드를 검증하며 잘못된 응답을 정상값으로 표시하지 않습니다.
+
+검증: 전체 단위/Worker/기존 C++ 연동 133개 PASS. T233 Offscreen/Fake Serial은
+DISARMED/ARMED/ERROR, ID12/13 전송 및 표시, ERROR 상세 조회 우선순위,
+HOME/PARK/T211 실패 차단, T232 재개와 기존 제어 우선순위를 검증합니다.
+실제 ESP32 통신/모터 동작은 NOT TESTED입니다.

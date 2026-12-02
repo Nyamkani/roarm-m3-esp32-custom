@@ -30,7 +30,7 @@ handler = main[main.index("// T232:"):main.index("// T=211:")]
 assert "GetPositionTracking(seq," in handler and "tracking::Format" in handler
 assert "SendRequest" not in handler and "parameter_fsm_" not in handler
 complete = motor[motor.index("void MotorInterface::CommComplete()"):motor.index("void MotorInterface::RecordCommunicationError()")]
-assert complete.index("home_stable_count_ = stable") < complete.index("RecordPositionTracking();")
+assert complete.index("home_stable_count_ = position_settlement_.Count()") < complete.index("RecordPositionTracking();")
 change = motor[motor.index("void MotorInterface::ChangeState("):motor.index("void MotorInterface::EnterState(")]
 assert change.index("RecordPositionTracking(true") < change.index("ExitState(state_)")
 send = motor[motor.index("esp_err_t MotorInterface::SendSyncPosition("):motor.index("void MotorInterface::CommSyncWrite()")]

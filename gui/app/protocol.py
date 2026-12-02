@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import json
 from typing import Any
 from app.tracking import validate_tracking
+from app.register_diagnostics import validate_registers
 
 COMMANDS = {
     211: "Motor 상태", 219: "Initialization 상태", 220: "Calibration 정보",
@@ -37,16 +38,22 @@ def load_json(text: str) -> Any:
         raise ValueError(f"Invalid JSON: {exc}") from exc
 
 
-def encode_command(text: str) -> tuple[int, bytes]:
-    """Canonical read-only queries; only T232 permits a bounded seq parameter."""
+def encode_command(text: str, *, register_access: bool = False) -> tuple[int, bytes]:
+    """Canonical read-only queries; T233 requires the diagnostics scheduler path."""
     if len(text.encode("utf-8")) > 512:
         raise ValueError("명령은 512 bytes 이하여야 합니다")
     data = load_json(text)
     if not isinstance(data, dict) or 'T' not in data:
         raise ValueError('허용 형식: {"T":211}; 추가 필드/배열/복수 명령 금지')
     command = data["T"]
-    if type(command) is not int or command not in COMMANDS:
+    if type(command) is not int or command not in (*COMMANDS, 233):
         raise ValueError("읽기 전용 T211/219/220/221/222/229/230/232만 허용합니다")
+    if command == 233:
+        if not register_access:
+            raise ValueError('T233은 Servo Feedback의 Register Read에서만 사용하세요')
+        if set(data) - {'T', 'id'} or ('id' in data and (type(data['id']) is not int or data['id'] not in SERVO_IDS)):
+            raise ValueError('T233 invalid fields/Servo ID')
+        return command, (json.dumps(data, separators=(",", ":")) + "\n").encode()
     allowed = {'T', 'seq', 'record_type', 'run'} if command == 232 else {'T'}
     if set(data) - allowed:
         raise ValueError('허용되지 않은 추가 필드; T232에만 seq 허용')
@@ -145,8 +152,10 @@ def home_phase(code: int, stage: int) -> str:
 
 def validate_response(data: dict[str, Any]) -> dict[str, Any]:
     command = data.get("T")
-    if type(command) is not int or command not in COMMANDS:
+    if type(command) is not int or command not in (*COMMANDS, 233):
         raise ValueError("Unknown/missing response T")
+    if command == 233:
+        return validate_registers(data)
     if command == 232:
         return validate_tracking(data)
     if data.get("ok") is False:
@@ -196,7 +205,7 @@ class RequestGate:
     def begin(self, command: int, now: float) -> None:
         if not self.connected or self.pending is not None:
             raise ValueError("Disconnected or request already pending")
-        if command not in COMMANDS:
+        if command not in (*COMMANDS, 233):
             raise ValueError("Command blocked")
         self.pending, self.started = command, now
 

@@ -13,7 +13,7 @@ retain their 15 ms budget, 2 ms feedback-response timeout and 30 ms freshness.
 1. `CommSendRequest/CommWaitResponse` reads 15 bytes from address 56 for each of
    ID11..17. Position, velocity and current are decoded with receive timestamps.
 2. `CommProcess` validates the complete frame, advances HOME/PARK commanded goals
-   from the previous commanded value by at most 3 counts (minimum goal interval
+   from the previous commanded value by at most 5 counts (experimental HOME_PARK_STEP_COUNTS) (minimum goal interval
    10 ms), then copies them to `cycle_command_`. HOME publishes its internal
    target snapshot here, **before** UART TX.
 3. `SendSyncPosition` serializes address 42, length 2 per included servo. Existing
@@ -232,3 +232,7 @@ Tests: `main/test_position_tracking.cpp`, new `main/test_tracking_runs.cpp`,
 `tools/home_reference_source_check.py`, `gui/tests/test_worker.py`, new
 `gui/tests/test_tracking_runs.py`, new `gui/tests/tracking_runs_gui_smoke.py`.
 Documentation: this file, `docs/CURRENT_FIRMWARE_COMMANDS.md`, `gui/README.md`.
+
+Current PARK MOVE stages: 0=ID11+12, 1=ID15, 2=ID16, 3=ID17, 4=ID14.
+Older recordings used a different stage order; interpret them using their firmware revision.
+HOME phase/stage codes are unchanged; no unvalidated elbow-clearance stage was added.

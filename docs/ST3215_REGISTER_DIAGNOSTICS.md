@@ -1,6 +1,6 @@
 # ST3215 읽기 전용 레지스터 진단 — T233
 
-T233은 DISARMED 상태에서 서보 내부 설정을 실제 READ로 조회합니다.
+T233은 DISARMED(Torque OFF 검증), ARMED 또는 ERROR 상태에서 서보 내부 설정을 실제 READ로 조회합니다.
 설정 변경, Torque 변경, EEPROM unlock/lock, 이동, 자동 Recovery를 수행하지 않습니다.
 T211/T221/T229/T232와 T232 Recorder는 변경하지 않습니다.
 
@@ -62,9 +62,12 @@ PID 배율, 전류/토크 환산, 속도·가속도의 물리 단위는 자동 �
 
 ## 실행 조건 및 제어 충돌 정책
 
-요청 시 DISARMED, 공개 Torque OFF 검증값, 대기 제어 요청 및 기존 진단을 검사합니다.
-ServoTask에서 다시 DISARMED, `torque_off_verified_`, ARM preflight 없음,
-Communication FSM IDLE, Parameter FSM 비동작 상태를 검사합니다.
+요청 및 ServoTask 실행 시 DISARMED+Torque OFF 검증 또는 ARMED 또는 ERROR를 허용합니다.
+ARMED/ERROR에서는 feedback_valid, move_allowed, initialization_complete, Torque OFF 검증을
+진단 허용 조건으로 사용하지 않습니다. ERROR 해제/안전 플래그 복원/자동 Torque 변경도 하지 않습니다.
+HOMING/PARKING은 BUSY, ARMING/DISARMING/FAULT_HOLD/INIT/BOOT_RECOVERY는 NOT_ALLOWED입니다.
+ServoTask가 ARM preflight 없음, 제어 요청 없음, Communication FSM IDLE 및 Parameter FSM
+비동작 상태를 다시 확인합니다. 미완료 Parameter transaction이 있는 ERROR는 여전히 BUSY입니다.
 Parameter FSM의 SUCCESS/FAILED는 완료된 비동작 상태이며, 미해결 EEPROM unlock은
 BeginRawRead 내부에서 추가 거부됩니다.
 
@@ -72,15 +75,15 @@ CommandTask의 ACCEPTED는 mailbox 접수일 뿐입니다. 실제 처리 시 다
 진행 중이면 **BUSY / active:false**로 끝나며 임의 재시도하지 않습니다. 상태/torque 조건이
 바뀌면 NOT_ALLOWED로 끝납니다. 사용자가 상태 확인 후 명시적으로 다시 요청해야 합니다.
 
-T210 ARM은 진단 busy 동안 MOTOR_UNAVAILABLE로 거부합니다. HOME/PARK는 원래 ARMED
-조건이므로 DISARMED 진단과 동시 접수되지 않습니다. 내부 제어 요청/상태 변경이 진단 도중
+T210 ARM은 진단 busy 동안 MOTOR_UNAVAILABLE로 거부합니다. ARMED에서 HOME/PARK 등
+제어 요청이 들어오면 진행 중 READ 하나를 마친 뒤 나머지 진단을 중단하고 제어 FSM에 양보합니다. 내부 제어 요청/상태 변경이 진단 도중
 감지되면 이미 송신한 READ의 응답/Timeout까지 처리하고 나머지 진단을 중단합니다.
 제어 요청을 진단 코드가 소비·실행·재전송하지 않습니다. OFF도 자동 발생시키지 않습니다.
 
 한 번에 하나의 UART transaction만 유지합니다. 각 READ 사이 최소 10ms를 양보하여
 기존 피드백 FSM이 진행하게 합니다. 통신의 기존 10ms 목표 주기, cycle Timeout,
-30ms freshness 조건은 변경하지 않습니다. 진단은 DISARMED idle 경계에서만 추가되며,
-진행 중인 피드백 패킷은 중단하지 않습니다. 추가 READ의 서비스 시간만큼 DISARMED에서
+30ms freshness 조건은 변경하지 않습니다. 진단은 허용 상태의 idle 경계에서만 추가되며,
+진행 중인 피드백 패킷은 중단하지 않습니다. 추가 READ의 서비스 시간만큼 DISARMED/ARMED에서
 새 피드백 cycle 시작의 지터는 발생할 수 있습니다. 실기에서 정확한 100Hz deadline을
 보장했다고 주장하지 않습니다. 동작 중 HOME/PARK 통신 경로에는 진단 READ를 넣지 않습니다.
 전체 진단에만 2초 제한을 두어 idle을 얻지 못해도 무기한 BUSY가 남지 않게 합니다.
@@ -121,7 +124,7 @@ ID14의 새 조회를 명시적으로 접수:
 | sampled_us | 각 READ 완료 시각. 미시도는 0. 실패는 실패 확인 시각이지 유효 측정이 아님 |
 | errors | 실패/미시도/미지원 필드만 표시. TIMEOUT / INVALID_RESPONSE / IO_ERROR / NOT_ALLOWED / NOT_READ / UNSUPPORTED |
 
-COMPLETE의 `ok:true`는 **지원하는 17개 레지스터 READ가 모두 성공**했다는 뜻입니다.
+COMPLETE의 `ok:true`는 **지원하는 22개 레지스터 READ가 모두 성공**했다는 뜻입니다.
 velocity_limit의 UNSUPPORTED는 항상 명시되며 지원하지 않는 항목까지 읽었다는 뜻은 아닙니다.
 하나라도 READ 실패하면 FAILED/ok:false이고 성공했던 앞부분만 raw로 남깁니다.
 이를 전체 성공으로 처리하지 않습니다. 나머지는 null/NOT_READ입니다.
@@ -134,7 +137,7 @@ Raw READ 실패 후에는 기존 RX_RECOVERY drain/error 정책을 재사용하�
 
 ## Goal Position 시점의 한계
 
-T233 Goal은 **DISARMED에서 조회한 시점의 주소 42 값**입니다. HOME 진행 중 값이나 Fault
+T233 Goal은 **허용 상태에서 조회한 시점의 주소 42 값**입니다. HOME 진행 중 값이나 Fault
 직전 값을 사후 복원한 것이 아닙니다. FAULT_HOLD/후속 작업이 Goal을 변경했다면 HOME 당시
 목표와 달라질 수 있습니다. 각 필드는 순차 측정이라 하나의 동시 Snapshot이 아닙니다.
 
@@ -157,8 +160,8 @@ MotorInterface 진단 함수와 T233 JSON handler의 실제 소스를 추출하�
 
 - 1/2byte READ, 정확한 wire packet, 허용되지 않은 주소/크기/ID 거부.
 - Timeout, 잘못된 ID/길이/CRC/servo error, TX 실패, partial RX.
-- Raw 결과 복사본과 다음 요청 간 격리, 모든 17개 raw 읽기, 부분 성공 후 전체 FAILED.
-- Parameter/communication BUSY, DISARMED 외 9개 상태, Torque OFF 미검증 거부 및 접수 후 재검증.
+- Raw 결과 복사본과 다음 요청 간 격리, 모든 22개 raw 읽기, 부분 성공 후 전체 FAILED.
+- Parameter/communication BUSY, 비허용 상태 및 HOME/PARK BUSY, DISARMED Torque OFF 미검증 거부 및 접수 후 재검증.
 - ARM/HOME/PARK/OFF 대기 시 outstanding READ를 완료한 후 진단 중단; feedback 소유권 중 시작 금지.
 - T233 엄격한 JSON 필드, 완료 시각, 저장 조회 무전송, **진단 경로 WRITE 0건**.
 - 기존 INIT Verify, ARM Torque Set/Verify, Goal Set/Verify, present-position Verify,
@@ -178,7 +181,7 @@ GUI 코드를 수정하지 않았으며 기존 GUI/Mock/C++ 연동 단위 테스
 5. UART trace에서 READ만 나가는지, feedback cycle 지터, Task stack high-water를 확인합니다.
 6. T232 Fault 기록과 비교하되 서로 다른 시점임을 유지합니다. 이동/고장 유발 시험은 이 절차에 포함하지 않습니다.
 
-## 이번 구현의 빌드/검증 결과
+## 초기 DISARMED 전용 구현 당시의 빌드/검증 결과
 
 - ESP-IDF 6.1, 새 `/tmp/roarm-t233-build` 전체 빌드 및 최종 변경 재빌드: PASS.
 - 앱 이미지 `0x4b080` bytes, 1 MiB 앱 파티션 여유 71%.
@@ -199,3 +202,69 @@ GUI 코드를 수정하지 않았으며 기존 GUI/Mock/C++ 연동 단위 테스
 `main/arm_command_interface.cpp`, `main/main.cpp`, `docs/CURRENT_FIRMWARE_COMMANDS.md`.
 신규: `main/st3215_register_map.h`, `main/st3215_register_diagnostics.h`,
 `main/test_st3215_register_diagnostics.cpp`, `tools/st3215_register_diagnostics_check.py`, 이 문서.
+
+
+## ARMED / ERROR 접근성 개선
+
+기존 제한은 CommandTask 접수와 ServoTask 실행의 중복 DISARMED+Torque OFF 검사였습니다.
+이제 ARMED/ERROR에서도 READ를 허용합니다. HOME/PARK 동안은 제어 cycle 우선으로 BUSY입니다.
+기존 JSON 요청과 최상위 응답 구조는 유지하며 values/sampled_us/errors에 다음 READ 항목을
+추가했습니다. 제조사 [ST 메모리 표](https://docs.waveshare.com/Memory_Map_Explanation/ST_Servo_Memory_Map_Explanation)
+및 기존 st3215.cpp의 feedback decode(56/69)를 대조했습니다.
+
+| values 필드 | 주소 | 길이 | 해석 |
+|---|---:|---:|---|
+| present_position | 56 | 2 | SRAM RO, BIT15 방향, raw 그대로 |
+| present_current | 69 | 2 | SRAM RO, 드라이버 BIT15 부호, raw 그대로 |
+| present_load | 60 | 2 | SRAM RO, BIT10 방향, 출력 duty 비율이며 힘 측정값 아님 |
+| present_voltage | 62 | 1 | SRAM RO, 0.1V 단위 raw |
+| servo_status | 65 | 1 | SRAM RO, 서보 오류 상태 bitmask raw |
+
+Torque Enable(40/1)과 Goal Position(42/2)은 기존 항목입니다. 2byte는 little endian이며
+응답은 unsigned raw 정수로 유지합니다. 실제 하드웨어 버전의 값/해석은 별도 실기 확인이 필요합니다.
+현재 batch는 시간차를 두고 읽으므로 여러 필드를 같은 순간의 원자적 Snapshot으로 해석하지 마세요.
+servo_status는 응답 packet ERROR byte와 다릅니다. packet 자체가 nonzero error를 보고하면
+기존 strict parser가 실패시키며, 그 경우 servo_status를 얻지 못할 수 있습니다.
+
+ERROR에서 실패한 READ 뒤에는 기존 RX_RECOVERY drain을 ServoTask에서 실행하고 2ms drain
+완료 후 통신 슬롯만 IDLE로 되돌립니다. 기존 HandleCommunicationFailure는 ERROR에서
+즉시 반환하므로 이 진단 전용 정리가 필요합니다. Motor FSM ERROR 및 output inhibit는 유지합니다.
+자동 ERROR Recovery/INIT/Torque OFF는 하지 않습니다. 배치 실패 결과도 그대로 보존합니다.
+UART flush 실패 시 기존 EnterError 처리를 사용하며 Raw READ를 자동 재전송하지 않습니다.
+
+ID12/13 사용 예 (UART0 JSON):
+
+```json
+{"T":233,"id":12}
+{"T":233}
+```
+
+같은 request_seq의 COMPLETE/FAILED 등 종료를 확인한 뒤 ID13을 별도로 요청합니다.
+
+```json
+{"T":233,"id":13}
+{"T":233}
+```
+
+기존 GUI는 이번 변경 대상이 아니므로 DISARMED 제한 및 기존 표시 항목이 남아 있습니다.
+ARMED/ERROR 조회는 직접 UART0 JSON 클라이언트로 수행해야 하며 다른 UART0 클라이언트와
+포트를 동시에 열지 않습니다. GUI의 상태 정책을 자동으로 완화하지 않았습니다.
+
+Raw/Set/Verify API 및 WRITE 정책은 그대로입니다. 22개 필드를 위한 JSON buffer만
+2304→3072 bytes로 확대했으며 최대 폭의 실패 응답도 host formatter test로 검증합니다.
+ARMED에서 진단 READ가 주기 지터/feedback freshness에 미치는 영향은 NOT TESTED입니다.
+기존 freshness/timeout/통신 실패 안전 정책은 완화하지 않습니다.
+
+### 접근성 개선 검증 결과
+
+- ESP-IDF 6.1 build/link PASS; 앱 0x4b8c0 bytes, DRAM 86,182 bytes.
+- 실제 Raw FSM/serializer/JSON handler + Fake UART: DISARMED/ARMED/ERROR에서
+  ID12/13 완료, 추가 raw 값, 상태별 UART/Parameter BUSY, HOME/PARK BUSY,
+  ERROR 실패 drain 후 명시적 재요청, 진단 WRITE 0건 PASS.
+- 기존 PARK 순서/5 counts, settlement, HOME Shoulder/reference, watchdog,
+  T232 recorder/JSON 회귀 PASS. GUI 기존 129 tests PASS (GUI 변경 없음).
+- compiler frame: ProcessRegisterDiagnostics 608, HandleJsonLine 3760,
+  CommandTask 560 bytes. CommandTask 6144 / ServoTask 4096 할당 유지.
+  개별 frame은 호출 경로 전체 또는 실기 stack high-water를 보장하지 않습니다.
+- 실기 ID12/13 값, ARMED 제어 지터, ERROR 실제 하드웨어 통신 및 stack high-water:
+  **NOT TESTED**. 업로드/모터 구동/commit/push 없음.

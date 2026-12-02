@@ -37,7 +37,7 @@
 | 230 | `{"T":230}` | Last verified double INIT scan masks | Read-only, **not** live servo torque check |
 | 231 | `{"T":231,"cmd":1}` | Explicit ERROR diagnostic recovery | `ERROR` only; triggers read-only INIT rescan, **does not change torque** |
 | 232 | `{"T":232}` or `{"T":232,"seq":123}` | Stored position-tracking sample; optional `record_type:"detailed"/"long_term"`, `run` | Completed/fault run metadata and bounded single-sample read-only memory lookup; no ST3215 access. [Fields and capture lifecycle](POSITION_TRACKING_DIAGNOSTICS.md) |
-| 233 | `{"T":233,"id":14}` to submit; `{"T":233}` for snapshot | ST3215 raw register diagnostics | DISARMED + verified torque OFF only; asynchronous READ via ServoTask; [schema and limits](ST3215_REGISTER_DIAGNOSTICS.md) |
+| 233 | `{"T":233,"id":14}` to submit; `{"T":233}` for snapshot | ST3215 raw register diagnostics | DISARMED + verified torque OFF, ARMED, or ERROR; HOME/PARK BUSY; asynchronous READ via ServoTask; [schema and limits](ST3215_REGISTER_DIAGNOSTICS.md) |
 
 `T=102/1041` input handling remains blocked by `move_allowed=false`. `T=218` initialization and physical calibration authorization are not implemented.
 

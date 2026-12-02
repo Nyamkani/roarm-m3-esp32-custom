@@ -1,5 +1,6 @@
-
 #pragma once
+
+#include "position_settlement.h"
 
 #include <cstddef>
 #include <atomic>
@@ -462,14 +463,15 @@ private:
     int64_t arm_start_us_ = 0;
     static constexpr int64_t ARM_TIMEOUT_US = 5000000;
     MotorCommandFrame hold_command_{};
-    enum class ParkPhase : uint8_t { RELEASE_SHOULDER, MOVE, SET_SHOULDER_GOAL, VERIFY_SHOULDER_GOAL, VERIFY_SHOULDER_POSITION, RESTORE_SHOULDER };
-    ParkPhase park_phase_ = ParkPhase::RELEASE_SHOULDER;
+    enum class ParkPhase : uint8_t { PREPARE, MOVE };
+    ParkPhase park_phase_ = ParkPhase::PREPARE;
     bool park_busy_ = false;
     bool park_stop_pending_ = false;
     MotorCommandFrame park_command_{};
     bool park_command_initialized_ = false;
     bool park_goal_busy_ = false;
-    uint16_t park_shoulder_hold_count_ = 0;
+    uint8_t park_torque_verified_ = 0;
+    bool park_seed_pending_ = false;
     int64_t park_last_goal_us_ = 0;
     static constexpr int64_t PARK_GOAL_PERIOD_US = 10000;
     static constexpr int32_t PARK_MAX_TRACKING_ERROR = 160;
@@ -477,19 +479,23 @@ private:
     int64_t park_preflight_deadline_us_ = 0;
     int64_t park_start_us_ = 0;
     uint8_t park_stable_count_ = 0;
-    uint8_t park_stage_ = 0; // base/shoulder -> elbow -> wrist -> roll -> gripper
+    uint8_t park_stage_ = 0; // base/shoulder -> wrist -> roll -> gripper -> elbow
     static constexpr int64_t PARK_TIMEOUT_US = 15000000;
-    static constexpr int32_t PARK_STEP_COUNTS = 3;
+    // Experimental shared HOME/PARK ramp increment; period remains 10 ms.
+    static constexpr int32_t HOME_PARK_STEP_COUNTS = 5;
     // Elbow (ID14) parking clearance: 3039 - 15 counts, to reduce
     // gripper contact when torque is released. Validate on hardware.
     static constexpr int16_t PARK_ELBOW_OFFSET = -15;
     static constexpr int16_t PARK_GOALS[MOTOR_COUNT] =
-        {2047, 1023, -1, static_cast<int16_t>(3039 + PARK_ELBOW_OFFSET),
+        {2047, 1023, 3071, static_cast<int16_t>(3039 + PARK_ELBOW_OFFSET),
          2047, 2047, 2047};
     bool PollArmPositionChecks();
     bool PollParkShoulder(bool enabled);
     bool IsParkStageServo(size_t index) const;
     bool IsHomeStageServo(size_t index) const;
+    // ID14 pre-shoulder clearance move is NOT enabled: no mechanically
+    // validated clearance target exists. Do not substitute HOME_GOALS[3].
+    // Keep existing phase codes until a validated target/stage is implemented.
     enum class HomePhase : uint8_t {
         PREPARE, MOVE_BASE, RELEASE_SHOULDER, MOVE_SHOULDER, SETTLE_SHOULDER,
         SET_SHOULDER_GOAL, VERIFY_SHOULDER_GOAL,
@@ -530,6 +536,10 @@ private:
     tracking::Reason tracking_reason_ = tracking::Reason::NONE;
     void RecordPositionTracking(bool force = false, bool terminal = false,
                                 bool freeze = false, bool events_only = false);
+    position_settlement::Observer position_settlement_{};
+    bool position_settled_ = false;
+    bool EvaluatePositionSettlement(const MotorCommandFrame& goals, uint8_t mask);
+    void ResetPositionSettlement() { position_settlement_.Reset(); position_settled_ = false; }
     uint8_t home_stable_count_ = 0;
     uint16_t home_shoulder_goal_ = 0;
     int64_t home_start_us_ = 0;

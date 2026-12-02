@@ -14,7 +14,11 @@ inline constexpr Register REGISTERS[] = {
     {"torque_limit",48,2,false}, {"torque_enable",40,1,false},
     {"max_torque",16,2,true}, {"phase",18,1,true},
     {"firmware_major",0,1,false}, {"firmware_minor",1,1,false},
-    {"servo_version_major",3,1,false}, {"servo_version_minor",4,1,false}
+    {"servo_version_major",3,1,false}, {"servo_version_minor",4,1,false},
+    // SRAM feedback: driver reads 56/69; vendor ST table confirms 60/62/65.
+    {"present_position",56,2,false}, {"present_current",69,2,false},
+    {"present_load",60,2,false}, {"present_voltage",62,1,false},
+    {"servo_status",65,1,false}
 };
 inline constexpr size_t REGISTER_COUNT = sizeof(REGISTERS)/sizeof(REGISTERS[0]);
 inline bool Allowed(uint8_t address, size_t size) {

@@ -207,5 +207,33 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(self.port.writes), 1)
 
 
+    def test_register_acceptance_is_not_action_ack(self) -> None:
+        from test_register_diagnostics import acceptance, snapshot
+        self.worker.submit('{"T":233,"id":14}')
+        self.pump_until(lambda: bool(self.port.writes))
+        self.port.feed((json.dumps(acceptance())+'\n').encode())
+        self.pump_until(lambda: len(self.responses) == 1)
+        self.assertEqual(self.acks, [])
+        self.worker.submit('{"T":233}')
+        self.pump_until(lambda: len(self.port.writes) == 2)
+        self.port.feed((json.dumps(snapshot())+'\n').encode())
+        self.pump_until(lambda: len(self.responses) == 2)
+        self.assertEqual(self.responses[-1]['status'], 'COMPLETE')
+
+    def test_register_timeout_no_resubmit(self) -> None:
+        self.worker.submit('{"T":233,"id":14}')
+        self.pump_until(lambda: not self.worker.isRunning())
+        self.assertEqual(len(self.port.writes), 1)
+        self.assertEqual(self.responses, [])
+
+    def test_register_unrelated_response_does_not_release_slot(self) -> None:
+        from test_register_diagnostics import acceptance
+        self.worker.submit('{"T":233,"id":14}')
+        self.pump_until(lambda: bool(self.port.writes))
+        self.port.feed((json.dumps(T211)+'\n'+json.dumps(acceptance())+'\n').encode())
+        self.pump_until(lambda: bool(self.responses))
+        self.assertEqual([d['T'] for d in self.responses], [233])
+
+
 if __name__ == "__main__":
     unittest.main()

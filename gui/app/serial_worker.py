@@ -98,7 +98,7 @@ class SerialWorker(QThread):
                                 command, wire = text.encode(time.monotonic())
                                 used_actions.add(text)
                             else:
-                                command, wire = encode_command(text)
+                                command, wire = encode_command(text, register_access=True)
                                 query = json.loads(wire)
                                 requested_sequence = query.get('seq', 0)
                                 requested_type = query.get('record_type', 'detailed')

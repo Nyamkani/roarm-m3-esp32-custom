@@ -129,6 +129,25 @@ void HandleJsonLine(const char* json) {
 
     const cJSON* type = cJSON_GetObjectItemCaseSensitive(root, "T");
 
+    // T241: ordinary MOVE HOLD-stop only. T0 and T210 retain their semantics.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) && type->valuedouble==241.0) {
+        const cJSON* cmd=cJSON_GetObjectItemCaseSensitive(root,"cmd");
+        unsigned fields=0;bool valid=true;
+        for(const cJSON* f=root->child;f;f=f->next) {
+            ++fields;
+            if(!f->string || (std::strcmp(f->string,"T") && std::strcmp(f->string,"cmd"))) valid=false;
+        }
+        valid &= fields==(cmd?2u:1u) && (!cmd || (cJSON_IsNumber(cmd) && cmd->valuedouble==1.0));
+        const bool submit=cmd!=nullptr;
+        const bool ok=valid && (!submit || motor_interface.RequestPositionMoveStop());
+        cJSON_Delete(root);
+        std::printf("{\"T\":241,\"ok\":%s,\"status\":\"%s\",\"output_enabled\":%s,\"move_status\":\"%s\",\"reason\":\"%s\"}\n",
+            ok?"true":"false",!valid?"INVALID_REQUEST":!ok?"NOT_ALLOWED":submit?"ACCEPTED":"QUERY",
+            MOTOR_POSITION_STOP_OUTPUT_ENABLE?"true":"false",
+            position_move::Name(motor_interface.GetPositionMoveStatus()),motor_interface.GetPositionMoveReason());
+        return;
+    }
+
     // T240 (T234 compatibility alias): volatile ESP32 MOVE speed configuration/query. No servo register IO.
     if (cJSON_IsObject(root) && cJSON_IsNumber(type) && (type->valuedouble == 240.0 || type->valuedouble == 234.0)) {
         const int command=static_cast<int>(type->valuedouble);

@@ -189,9 +189,35 @@ bool MotorInterface::SetPositionMoveSpeed(int speed)
     return true;
 }
 
+bool MotorInterface::RequestPositionMoveStop()
+{
+    // CommandTask publishes only an atomic state. UART/goal/epoch belong to ServoTask.
+    if (!MOTOR_POSITION_MOVE_OUTPUT_ENABLE || !MOTOR_POSITION_STOP_OUTPUT_ENABLE ||
+        !CanExecuteMove() || servo_request_.load() != ServoRequest::NONE) return false;
+    auto expected=position_move::Status::RUNNING;
+    return move_status_.compare_exchange_strong(expected, position_move::Status::STOP_REQUESTED);
+}
+
+void MotorInterface::AbortPositionMove(const char* reason)
+{
+    const auto status=move_status_.load();
+    if (!move_active_ && status!=position_move::Status::ACCEPTED &&
+        status!=position_move::Status::STOP_REQUESTED && status!=position_move::Status::STOPPING &&
+        status!=position_move::Status::STOPPED_HOLD) return;
+    move_reason_.store(reason);
+    move_status_.store(position_move::Status::UNKNOWN);
+    move_request_status_.store(position_move::Status::UNKNOWN);
+    move_active_=false;move_finished_=false;
+    move_epoch_.fetch_add(1);
+    ResetPositionSettlement();
+}
+
 bool MotorInterface::RequestPositionMove(const JointAngles& target)
 {
     const auto epoch = move_epoch_.load();
+    auto admission=move_status_.load();
+    if (admission==position_move::Status::STOP_REQUESTED || admission==position_move::Status::STOPPING ||
+        admission==position_move::Status::UNKNOWN) return false;
     const auto hold_status=hold_test_status_.load();
     if (hold_status==HoldTestStatus::PENDING || hold_status==HoldTestStatus::CAPTURED ||
         hold_status==HoldTestStatus::WRITE_SENT) return false;
@@ -206,12 +232,11 @@ bool MotorInterface::RequestPositionMove(const JointAngles& target)
     for (size_t i=0;i<MOTOR_COUNT;++i) actual.counts[i]=feedback.motors[i].position;
     JointAngles measured{};
     if (!JointMapper::ToJointAngles(actual, measured)) return false;
-    const auto status = move_status_.load();
     position_move::Request request{positions.counts, epoch, move_speed_.load()};
     // Latest validated target wins; publication is not proof of execution.
     move_request_status_.store(position_move::Status::ACCEPTED);
-    if (status != position_move::Status::RUNNING)
-        move_status_.store(position_move::Status::ACCEPTED);
+    if (admission != position_move::Status::RUNNING && admission != position_move::Status::STOPPED_HOLD &&
+        !move_status_.compare_exchange_strong(admission, position_move::Status::ACCEPTED)) return false;
     // Publish last: an immediate consumer must not have RUNNING/SETTLED
     // overwritten by a delayed producer-side ACCEPTED store.
     move_request_.Write(request);
@@ -220,6 +245,54 @@ bool MotorInterface::RequestPositionMove(const JointAngles& target)
 
 bool MotorInterface::ProcessPositionMove(int64_t now_us)
 {
+    const auto status=move_status_.load();
+    // OFF/PARK/HOME use the existing mailbox and take priority at IDLE.
+    if (servo_request_.load()!=ServoRequest::NONE) return true;
+    if (status==position_move::Status::UNKNOWN) return true;
+    if (status==position_move::Status::STOP_REQUESTED) {
+        move_epoch_.fetch_add(1); // Discard every pre-stop target, including in-flight publication.
+        move_finished_=false;
+        ServoPositions actual{};
+        bool safe=MOTOR_POSITION_STOP_OUTPUT_ENABLE && move_active_ && CanExecuteMove() &&
+            ValidateFeedback(cycle_feedback_,now_us);
+        for(size_t i=0;i<MOTOR_COUNT;++i) {
+            const auto& fb=cycle_feedback_.motors[i];
+            actual.counts[i]=fb.position;
+            safe &= fb.valid && fb.timestamp_us<=now_us && now_us-fb.timestamp_us<=FEEDBACK_TIMEOUT_US &&
+                std::abs(int(fb.velocity))<=position_settlement::SETTLE_VELOCITY_LIMIT &&
+                std::abs(int(fb.position)-hold_command_.motors[i].target_position)<=position_move::MAX_INCREMENT;
+        }
+        JointAngles measured{};
+        safe &= position_move::ValidGoals(actual.counts) &&
+            JointMapper::ToJointAngles(actual,measured,position_move::START_COUPLING_LIMIT);
+        if (!safe) { AbortPositionMove("STOP_HOLD_UNSAFE"); EnterError(); return false; }
+        for(size_t i=0;i<MOTOR_COUNT;++i)
+            hold_command_.motors[i].target_position=actual.counts[i];
+        move_stop_goal_=hold_command_;
+        move_deadline_us_=now_us+5000000;
+        ResetPositionSettlement();
+        move_reason_.store("NONE");
+        move_status_.store(position_move::Status::STOPPING);
+        return true;
+    }
+    if (status==position_move::Status::STOPPING) {
+        if (!ValidateFeedback(cycle_feedback_,now_us) || now_us>move_deadline_us_) {
+            AbortPositionMove("STOP_FEEDBACK_OR_TIMEOUT"); EnterError(); return false;
+        }
+        ServoPositions actual{};
+        for(size_t i=0;i<MOTOR_COUNT;++i) {
+            actual.counts[i]=cycle_feedback_.motors[i].position;
+            if (std::abs(int(actual.counts[i])-move_stop_goal_.motors[i].target_position)>position_move::TRACKING_LIMIT) {
+                AbortPositionMove("STOP_TRACKING_ERROR"); EnterError(); return false;
+            }
+        }
+        JointAngles measured{};
+        if (!position_move::ValidGoals(actual.counts) ||
+            !JointMapper::ToJointAngles(actual,measured,position_move::FEEDBACK_COUPLING_LIMIT)) {
+            AbortPositionMove("STOP_FEEDBACK_ERROR"); EnterError(); return false;
+        }
+        return true; // Frozen HOLD; never advance the interrupted limiter.
+    }
     SharedSnapshotFrame<position_move::Request> request{};
     if (!move_request_.Read(request) || request.data.epoch != move_epoch_.load()) return true;
     if (servo_request_.load() != ServoRequest::NONE) return true;
@@ -250,9 +323,15 @@ bool MotorInterface::ProcessPositionMove(int64_t now_us)
     bool restarted=false;
     if (new_request) {
         move_processed_seq_=request.seq;
+        if (status==position_move::Status::STOPPED_HOLD && request.data.goals==move_trajectory_.Goal()) {
+            move_request_status_.store(position_move::Status::REJECTED);
+            move_reason_.store("INTERRUPTED_TARGET");
+            return true; // No request ID: identical retransmission cannot re-arm an interrupted target.
+        }
         if ((move_active_ || move_finished_) && request.data.goals == move_trajectory_.Goal()) {
             move_request_status_.store(position_move::Status::ACCEPTED);
-            move_status_.store(move_active_ ? position_move::Status::RUNNING : position_move::Status::SETTLED);
+            auto expected=status;
+            move_status_.compare_exchange_strong(expected,move_active_ ? position_move::Status::RUNNING : position_move::Status::SETTLED);
         } else {
             position_move::Goals start{};
             bool stationary=true;
@@ -280,7 +359,8 @@ bool MotorInterface::ProcessPositionMove(int64_t now_us)
                 ResetPositionSettlement();
                 move_reason_.store("NONE");
                 move_request_status_.store(position_move::Status::ACCEPTED);
-                move_status_.store(position_move::Status::RUNNING);
+                auto expected=status;
+                move_status_.compare_exchange_strong(expected,position_move::Status::RUNNING);
             }
         }
     }
@@ -766,7 +846,9 @@ void MotorInterface::ChangeState(MotorInterfaceState next)
         return;
 
     // A transition invalidates old MOVE mailboxes, including re-ARM.
-    if (move_active_ || move_status_.load() == position_move::Status::ACCEPTED)
+    if (move_active_ || move_status_.load() == position_move::Status::ACCEPTED ||
+        move_status_.load() == position_move::Status::STOP_REQUESTED ||
+        move_status_.load() == position_move::Status::STOPPING)
         move_status_.store(next == MotorInterfaceState::ERROR ?
             position_move::Status::UNKNOWN : position_move::Status::INTERRUPTED);
     move_active_ = false;
@@ -2928,7 +3010,10 @@ void MotorInterface::CommSyncWrite()
         MOTOR_PWM_OUTPUT_ENABLE;
 #endif
 
-    if (!output_enabled ||
+    if ((state_ == MotorInterfaceState::ARMED &&
+         (move_status_.load()==position_move::Status::STOP_REQUESTED ||
+          move_status_.load()==position_move::Status::UNKNOWN)) ||
+        !output_enabled ||
         (state_ != MotorInterfaceState::ARMED &&
          state_ != MotorInterfaceState::PARKING &&
          state_ != MotorInterfaceState::HOMING &&
@@ -3057,13 +3142,17 @@ void MotorInterface::CommComplete()
         }
     }
     if (state_ == MotorInterfaceState::ARMED && move_active_) {
-        MotorCommandFrame goals{};
-        for(size_t i=0;i<MOTOR_COUNT;++i)
+        auto expected=move_status_.load();
+        const bool stopping=expected==position_move::Status::STOPPING;
+        MotorCommandFrame goals=move_stop_goal_;
+        if (!stopping) for(size_t i=0;i<MOTOR_COUNT;++i)
             goals.motors[i].target_position=move_trajectory_.Goal()[i];
-        if (EvaluatePositionSettlement(goals, 0x7f)) {
+        if ((stopping || expected==position_move::Status::RUNNING) &&
+            EvaluatePositionSettlement(goals, 0x7f) &&
+            move_status_.compare_exchange_strong(expected, stopping ?
+                position_move::Status::STOPPED_HOLD : position_move::Status::SETTLED)) {
             move_active_=false;
-            move_finished_=true;
-            move_status_.store(position_move::Status::SETTLED);
+            move_finished_=!stopping;
         }
     }
     if (state_ == MotorInterfaceState::PARKING &&
@@ -3153,7 +3242,7 @@ void MotorInterface::UpdateCommunicationError()
 
 void MotorInterface::HandleCommunicationFailure()
 {
-    if (move_active_) move_reason_.store("COMM_ERROR");
+    AbortPositionMove("COMM_ERROR");
     if (state_ == MotorInterfaceState::ERROR)
         return;
 
@@ -3188,7 +3277,7 @@ void MotorInterface::HandleCommunicationFailure()
 
 void MotorInterface::EnterError()
 {
-    if (move_active_ && std::strcmp(move_reason_.load(), "NONE") == 0) move_reason_.store("SERVO_ERROR");
+    AbortPositionMove(std::strcmp(move_reason_.load(), "NONE") == 0 ? "SERVO_ERROR" : move_reason_.load());
     if (state_ == MotorInterfaceState::ERROR)
         return;
 

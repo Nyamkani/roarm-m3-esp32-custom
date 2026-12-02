@@ -9,6 +9,9 @@
 #ifndef MOTOR_POSITION_MOVE_OUTPUT_ENABLE
 #define MOTOR_POSITION_MOVE_OUTPUT_ENABLE 0
 #endif
+#ifndef MOTOR_POSITION_STOP_OUTPUT_ENABLE
+#define MOTOR_POSITION_STOP_OUTPUT_ENABLE 0
+#endif
 namespace position_move {
 using Goals = std::array<int16_t, 7>;
 inline constexpr int SPEED_DEFAULT = 300;
@@ -26,7 +29,7 @@ inline bool ValidGoals(const Goals& g) {
     for(unsigned i=0;i<7;++i) if(g[i]<low[i] || g[i]>high[i]) return false;
     return true;
 }
-enum class Status : uint8_t { IDLE, ACCEPTED, RUNNING, SETTLED, REJECTED, INTERRUPTED, UNKNOWN };
+enum class Status : uint8_t { IDLE, ACCEPTED, RUNNING, SETTLED, REJECTED, INTERRUPTED, UNKNOWN, STOP_REQUESTED, STOPPING, STOPPED_HOLD };
 inline const char* Name(Status s) {
     switch(s) {
     case Status::IDLE: return "IDLE";
@@ -35,6 +38,9 @@ inline const char* Name(Status s) {
     case Status::SETTLED: return "SETTLED";
     case Status::REJECTED: return "REJECTED";
     case Status::INTERRUPTED: return "INTERRUPTED";
+    case Status::STOP_REQUESTED: return "STOP_REQUESTED";
+    case Status::STOPPING: return "STOPPING";
+    case Status::STOPPED_HOLD: return "STOPPED_HOLD";
     default: return "UNKNOWN";
     }
 }

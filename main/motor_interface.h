@@ -283,9 +283,11 @@ public:
     uint32_t GetHomeFaultDiagnostic() const { return home_fault_diagnostic_.load(); }
     // CommandTask publishes a mailbox; only ServoTask consumes/executes it.
     bool RequestPositionMove(const JointAngles& target);
+    bool RequestPositionMoveStop();
     bool IsPositionMoveBusy() const {
         const auto status=move_status_.load();
-        return status==position_move::Status::ACCEPTED || status==position_move::Status::RUNNING;
+        return status==position_move::Status::ACCEPTED || status==position_move::Status::RUNNING ||
+            status==position_move::Status::STOP_REQUESTED || status==position_move::Status::STOPPING;
     }
     bool SetPositionMoveSpeed(int speed);
     position_move::Status GetPositionMoveRequestStatus() const { return move_request_status_.load(); }
@@ -488,6 +490,8 @@ private:
     std::atomic<const char*> move_reason_{"NONE"};
     int64_t move_deadline_us_ = 0;
     bool ProcessPositionMove(int64_t now_us);
+    void AbortPositionMove(const char* reason);
+    MotorCommandFrame move_stop_goal_{};
 
     enum class ParkPhase : uint8_t { PREPARE, MOVE };
     ParkPhase park_phase_ = ParkPhase::PREPARE;

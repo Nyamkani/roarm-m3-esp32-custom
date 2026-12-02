@@ -92,3 +92,87 @@ adapter tests verify small retarget admission and rejected offset=2 replacement
 preserving the old move. Observed retarget coupling error <=1 count and maximum
 per-servo increment 5 counts. Physical output remains OFF; mechanical behavior
 and torque sharing are NOT TESTED.
+
+## General MOVE HOLD-stop and communication failure (baseline e4d0cbf)
+
+`T241` was unused in the local command table. `{"T":241,"cmd":1}` requests
+ordinary MOVE stop, `{"T":241}` queries it. Exact fields only, cmd must be numeric
+1; duplicates/unknown fields/bools are rejected. Replies contain T, ok, status
+(ACCEPTED/QUERY/NOT_ALLOWED/INVALID_REQUEST), output_enabled, move_status, reason.
+T240/T234 keep their fields, with the additional move_status values below.
+Default build rejects submission: both MOVE and the independent
+`MOTOR_POSITION_STOP_OUTPUT_ENABLE` remain 0. No readiness flag is enabled.
+ACK means mailbox admission, not physical stop. Example default response:
+`{"T":241,"ok":false,"status":"NOT_ALLOWED","output_enabled":false,"move_status":"IDLE","reason":"NONE"}`.
+
+State path:
+```
+RUNNING -> STOP_REQUESTED -> STOPPING -> STOPPED_HOLD
+                         \-> UNKNOWN (unsafe capture, feedback, TX, timeout)
+RUNNING -> SETTLED                        (normal completion, unchanged)
+active MOVE/STOP -> INTERRUPTED           (existing PARK/HOME/OFF transition)
+```
+
+CommandTask is the single JSON producer. It CASes RUNNING to STOP_REQUESTED;
+ServoTask owns goals, limiter, observer, epoch and UART1. This mailbox is separate
+from servo_request_, so STOP cannot overwrite an OFF/PARK/HOME request. Existing
+control requests take priority at the idle transaction boundary. STOP suppresses
+new ordinary position writes while waiting for capture. A packet already being
+sent cannot be recalled. The ServoTask invalidates the pre-stop epoch before
+capture; a delayed old T102 publication cannot revive the trajectory. T102 is
+blocked during STOP and UNKNOWN. Consumer completion/retarget status uses CAS
+so it cannot erase an admitted STOP. A pending PARK/HOME/OFF transitions through
+the existing FSM and marks MOVE INTERRUPTED, rather than claiming STOPPED_HOLD.
+
+Capture is deliberately conservative: all feedback fresh <=30ms, raw joint
+bounds valid, shoulder sum error <=10, absolute velocity <=50 raw and each
+actual-command delta <=5 counts. No forced shoulder mirroring. These numerical
+checks do NOT prove safe braking or absence of torque conflict. Unsafe capture
+returns UNKNOWN/STOP_HOLD_UNSAFE and follows existing ERROR handling; it does
+not send a new hold goal or command torque OFF. Accepted capture freezes all
+seven goals and resets the observer. STOPPED_HOLD requires successful final TX
+plus new feedback, +/-10 error, <=50 velocity, <=2 span and 200ms continuous
+stability. A 5s STOP deadline ends in UNKNOWN; no indefinite wait. Continued
+feedback mapping/tracking checks remain active during STOPPING.
+
+First communication failure now aborts ordinary MOVE/STOP immediately, increments
+its epoch and reports UNKNOWN/COMM_ERROR before the existing error counter can
+escalate the motor FSM. Failed feedback is invalidated by the existing path.
+Even if communication recovers and the generic output inhibit is cleared,
+ARMED+UNKNOWN suppresses position writes and T102 admission. UNKNOWN is deliberately
+latched for this phase (no automatic clear/resume API); operator investigation
+and a supervised restart are required before new ordinary MOVE. The servo may
+continue its last internally stored target: UNKNOWN is neither braking nor
+torque-off confirmation. Existing HOME/PARK communication/error handling is
+unchanged. A different valid target after STOPPED_HOLD uses first-MOVE admission;
+a retransmission of the interrupted target is REJECTED/INTERRUPTED_TARGET and
+keeps STOPPED_HOLD. No request ID exists to distinguish stale from deliberate
+identical resubmission. State transitions still invalidate old mailboxes.
+
+T0 remains ArmCommandInterface::RequestStop -> RequestServoOff, an asynchronous
+no-park OFF request, not a hardware E-stop. Existing servo_request_ uses store
+for ON/OFF/PARK and CAS for scoped HOME: multiple legacy producers may overwrite
+a pending request (last store wins). This change does not claim to fix or provide
+safety-rated priority among those legacy commands. STOP itself cannot overwrite
+them. KCF silence does not cancel one-shot T102; heartbeat/streaming leases remain
+out of scope. GUI, PID, ST3215 and HOME/PARK algorithms are unchanged.
+
+Host tests compile actual MOVE, communication-failure, SYNC_WRITE gating,
+settlement and T241 JSON code with simulated UART/clock/feedback. Both output
+flags OFF, MOVE ON/STOP OFF, and both ON are tested only in host executables.
+They cover capture rejection, TX failure, stale feedback, timeout, STOP/T102,
+STOP/PARK/HOME/OFF boundaries, T0 parser, epoch invalidation, no replay and 200ms
+settlement. State boundary tests exercise the production ChangeState prefix;
+full HOME/PARK sequencing remains covered by existing dedicated regressions.
+They are deterministic interleaving tests, not real FreeRTOS scheduling/WCET tests.
+Before physical enable: validate deceleration/braking, inertia/gravity effects,
+paired shoulder torque, worst-case UART timing, independent E-stop and recovery
+policy. Actual hardware stop and torque safety: NOT TESTED.
+
+Validation result for this change: all nine `tools/*check.py` host regressions
+passed; ESP-IDF v6.1 `idf.py -B build build` passed (binary 0x4ca80 bytes,
+70% app-partition space free); `git diff --check` passed. STOP host coverage also
+checks both STOP/PARK arrival orderings and repeated unchanged feedback cannot
+complete STOP. An initial host-only unused-type warning was fixed before the
+successful runs. ESP-IDF reports dependency Kconfig deprecation notices, not
+build failures. Build log: `build/move-stop-build.log` (local, not committed).

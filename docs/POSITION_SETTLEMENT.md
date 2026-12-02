@@ -1,5 +1,7 @@
 # Position arrival / settlement
 
+> **Documentation scope — v0.2.3 (2026-12-02):** The opening 3-count/±15/10-cycle discussion describes an earlier stage. The current HOME/PARK path has 5-count goal increments (with a common-progress dual-Shoulder PARK path), and completion requires successful final TX, fresh distinct feedback, position ±10, speed ±50, span ≤2 counts for 200ms. See [current firmware commands](CURRENT_FIRMWARE_COMMANDS.md) and [documentation index](README.md). Historical details below are retained for traceability.
+
 ## 확인된 이전 경로
 
 `CommProcess()`는 HOME/PARK의 이전 commanded goal에서 최대 3 counts씩 목표를

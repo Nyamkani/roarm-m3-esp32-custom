@@ -1,5 +1,7 @@
 # Motion / Stop FSM design (staged implementation)
 
+> **Documentation scope — v0.2.3 (2026-12-02):** Future generic MOVE/STOP coordinator design, not an implemented generic-motion FSM. Existing HOME/PARK Servo FSM and operation statuses are distinct. Upper KCF will own trajectory/path/Follower features. For currently applicable commands and limits, use [CURRENT_FIRMWARE_COMMANDS.md](CURRENT_FIRMWARE_COMMANDS.md) and [documentation index](README.md). Historical sections below are retained for traceability.
+
 ## Scope and status
 
 This document proposes a two-layer control model for RoArm-M3. It is **not** a safety-certified emergency-stop implementation.

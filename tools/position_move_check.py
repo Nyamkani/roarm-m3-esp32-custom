@@ -140,8 +140,66 @@ void trajectory_tests(){
  auto near=a;near[2]+=5;assert(!t.Begin(near,a,100,0));
  auto bad=a;bad[2]+=13;assert(!t.Begin(bad,b,100,0));
 }
+
+void retarget_tests(){
+ using namespace position_move;
+ constexpr auto source=StartSource::COMMANDED_RETARGET;
+ int max_error=0,max_step=0;
+ for(int speed:{10,100,300}) for(int offset:{-1,0,1}) {
+  Goals a{2047,2000,int16_t(2094+offset),2047,2047,2047,2047};
+  // Small, reversed, stationary shoulder, same target, one-sided rounding.
+  for(int change:{-10,-1,0,1,10}) {
+   auto b=a;b[1]+=change;b[2]=4094-b[1];b[0]+=20;
+   Limiter l;assert(l.Begin(a,b,speed,0,source));assert(l.Current()==a);
+   auto prev=a;
+   for(int64_t now=10000;now<=4000000;now+=10000){
+    assert(l.Advance(now));auto q=l.Current();
+    max_error=std::max(max_error,std::abs(q[1]+q[2]-4094));
+    assert(std::abs(q[1]+q[2]-4094)<=1);
+    for(unsigned i=0;i<7;++i){int step=std::abs(q[i]-prev[i]);max_step=std::max(max_step,step);assert(step<=5);}
+    prev=q;
+   }
+   assert(l.Current()==b);
+  }
+  // Repeated reversal before completion. All seven axes share one progress.
+  Limiter l;auto current=a;int64_t now=0;Goals goal=a;
+  for(int n=0;n<150;++n){
+   goal=current;goal[1]+=(n%2? -7:9);goal[2]=4094-goal[1];goal[0]+=(n%2?-20:20);
+   assert(l.Begin(current,goal,speed,now,source));assert(l.Current()==current);
+   auto start=current;
+   int distance=0;for(unsigned i=0;i<7;++i)distance=std::max(distance,std::abs(goal[i]-start[i]));
+   int64_t progress=0;
+   for(int dt:{5000,10000,17000,500000}) {
+    now+=dt;progress=std::min<int64_t>(distance*1000000LL,progress+std::min<int64_t>(speed*int64_t(dt),5000000));
+    assert(l.Advance(now));auto q=l.Current();
+    assert(std::abs(q[1]+q[2]-4094)<=1);
+    max_error=std::max(max_error,std::abs(q[1]+q[2]-4094));
+    for(unsigned i=0;i<7;++i){
+     assert(q[i]==start[i]+int64_t(goal[i]-start[i])*progress/(distance*1000000LL));
+     int step=std::abs(q[i]-current[i]);max_step=std::max(max_step,step);assert(step<=5);
+    }
+    current=q;
+   }
+  }
+  for(int i=0;i<300;++i){now+=10000;assert(l.Advance(now));auto q=l.Current();
+   assert(std::abs(q[1]+q[2]-4094)<=1);
+   for(unsigned j=0;j<7;++j)assert(std::abs(q[j]-current[j])<=5);
+   current=q;
+  }
+  assert(current==goal);assert(current[1]+current[2]==4094);
+  assert(l.Begin(current,current,speed,now,source));assert(l.Advance(now+10000));assert(l.Current()==current);
+ }
+ Goals a{2047,2000,2093,2047,2047,2047,2047},b=a;b[1]=2010;b[2]=2084;
+ Limiter l;assert(!l.Begin(a,b,100,0)); // Initial measured start stays strict.
+ assert(l.Begin(a,b,100,0,source));
+ a[2]=2096;assert(!l.Begin(a,b,100,0,source)); // Not quantization.
+ b[2]++;assert(!l.Begin(a,b,100,0,source));
+ a[1]=1022;assert(!l.Begin(a,b,100,0,source));
+ std::cout<<"PASS retarget speeds=10/100/300, 1350 replacements, max coupling error="<<max_error
+          <<", max per-servo increment="<<max_step<<"\n";
+}
 int main(){
- trajectory_tests();
+ trajectory_tests();retarget_tests();
  using R=ArmCommandInterface::CommandResult;
  MotorInterface m;ArmCommandInterface parser(m);
  assert(parser.HandleJsonCommand("{bad")==R::INVALID_JSON);
@@ -209,6 +267,40 @@ int main(){
  JointAngles expected{};expected.base=-0.3f;expected.shoulder=-0.2f;expected.elbow=1.9f;expected.gripper=3.14f;
  ServoPositions mapped{};assert(JointMapper::ToServoPositions(expected,mapped));
  for(unsigned i=0;i<7;++i)assert(update.hold_command_.motors[i].target_position==mapped.counts[i]);
+
+ // Start from a previously generated command, not a feedback recapture.
+ // Larger measured initial offset still has the original admission policy.
+ for(int offset:{-1,1,2}) {
+  MotorInterface rt;ArmCommandInterface rp(rt);
+  position_move::Goals start{2047,2000,int16_t(2094+offset),2047,2047,2047,2047};
+  auto original=start;original[1]=2200;original[2]=1894;
+  assert(rt.move_trajectory_.Begin(start,original,100,clock_us));
+  rt.move_active_=true;rt.move_deadline_us_=clock_us+10000000;
+  rt.move_status_=position_move::Status::RUNNING;
+  for(unsigned i=0;i<7;++i){rt.hold_command_.motors[i].target_position=start[i];rt.cycle_feedback_.motors[i].position=start[i];}
+  ServoPositions requested{};requested.counts=start;requested.counts[1]=2010;requested.counts[2]=2084;
+  JointAngles joints{};assert(JointMapper::ToJointAngles(requested,joints));
+  char json[512];std::snprintf(json,sizeof(json),
+   R"({"T":102,"base":%.9g,"shoulder":%.9g,"elbow":%.9g,"wrist":%.9g,"roll":%.9g,"hand":%.9g})",
+   double(joints.base),double(joints.shoulder),double(joints.elbow),double(joints.wrist),double(joints.roll),double(joints.gripper));
+  assert(rp.HandleJsonCommand(json)==R::ACCEPTED);
+  assert(rt.ProcessPositionMove(clock_us));assert(rt.move_active_ && rt.errors==0);
+  if(offset==2){
+   assert(rt.GetPositionMoveRequestStatus()==position_move::Status::REJECTED);
+   assert(rt.move_trajectory_.Goal()==original);
+   clock_us+=20000;assert(rt.ProcessPositionMove(clock_us));
+   assert(rt.hold_command_.motors[1].target_position>start[1]);
+  }else{
+   assert(rt.GetPositionMoveRequestStatus()==position_move::Status::ACCEPTED);
+   for(unsigned i=0;i<7;++i)assert(rt.hold_command_.motors[i].target_position==start[i]);
+   for(int i=0;i<150;++i){clock_us+=10000;auto old=rt.hold_command_;assert(rt.ProcessPositionMove(clock_us));
+    assert(std::abs(rt.hold_command_.motors[1].target_position+rt.hold_command_.motors[2].target_position-4094)<=1);
+    for(unsigned j=0;j<7;++j)assert(std::abs(rt.hold_command_.motors[j].target_position-old.motors[j].target_position)<=5);
+    rt.FeedbackTick();rt.Complete();
+   }
+   assert(rt.GetPositionMoveStatus()==position_move::Status::SETTLED);
+  }
+ }
  MotorInterface rejected;ArmCommandInterface pr(rejected);
  assert(pr.HandleJsonCommand(target)==R::ACCEPTED);rejected.cycle_feedback_.motors[0].velocity=51;
  assert(rejected.ProcessPositionMove(clock_us));assert(rejected.GetPositionMoveStatus()==position_move::Status::REJECTED);
@@ -255,4 +347,4 @@ for gate in (0,1):
  assert [v['status'] for v in replies]==['QUERY','NOT_ALLOWED','QUERY','CONFIGURED','CONFIGURED','INVALID_REQUEST','INVALID_REQUEST','INVALID_REQUEST','NOT_ALLOWED']
  assert replies[0]['output_enabled']==bool(gate)
  assert replies[0]['max_speed']==300 and replies[0]['T']==240
- print(output.splitlines()[-1])
+ print("\n".join(line for line in output.splitlines() if line.startswith("PASS")))

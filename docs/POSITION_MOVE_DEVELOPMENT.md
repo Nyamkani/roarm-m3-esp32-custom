@@ -57,3 +57,38 @@ python3 tools/position_move_check.py
 The host harness compiles actual ArmCommandInterface, production MOVE/settlement adapters and T240/T234 dispatch with real cJSON/JointMapper and fake clock/feedback. It tests output OFF and simulated ON without modifying production readiness flags. Coverage: finite fields/limits, T1041 rejection, speed validation, 10ms/irregular/fractional increments, delayed cap, no overshoot, continuous retarget at nonzero velocity, one-shot execution after >1s silence, final HOLD, coupling/tracking rejection, epoch invalidation, pending PARK priority and watchdog. Existing PARK v0.2.3/HOME/settlement/T232/T233 regressions and joint/FK host tests are also run.
 
 Build PASS is not physical validation. GUI/KCF, calibration/initialization implementation, persistent speed, acceleration, high-level trajectories, streaming-loss stop and hardware E-stop integration are excluded. Before enabling physical MOVE, independently validate mechanical limits, pairing/torque sharing, clearances, current/temperature/oscillation, actual velocity response, UART worst-case timing, watchdog margin and stop behavior. Hardware: NOT TESTED. No commit/push/PR/flash/motor execution.
+
+## Shoulder retarget correction (baseline 088bf9c)
+
+Reproduced before modification: commanded ID12/13=2000/2093 to 2010/2084
+was rejected because Begin reused the measured-start minimum 50-count travel.
+The measured-start policy above remains unchanged, including stationary/HOLD
+matching, coupling <=10 and opposed minimum travel for a nonzero offset.
+
+Only an active MOVE uses `StartSource::COMMANDED_RETARGET`, starting at the
+previous command. Its independent quantization allowance is **one count**;
+this is not a mechanical feedback tolerance. Final targets must sum to 4094,
+same-direction motion is rejected, and raw bounds still apply. A one-sided
+one-count correction is allowed only for this commanded quantization case.
+Offsets greater than one are conservatively rejected even if an initial
+measured-offset trajectory is still progressing; the old approved trajectory
+continues. Retrying later is the caller's decision, not an automatic retry.
+
+Begin emits the unchanged previous command. The existing common progress and
+signed integer truncation are retained: opposing shoulder distances differ by
+at most one count, so their truncated contributions leave the sum within
+4094 +/-1 and exactly 4094 at completion. No forced mirroring or clipping is
+introduced. Each coordinate changes by at most five counts per update; fractional
+elapsed-time speed accounting is unchanged. Actual feedback still independently
+passes the 32-count coupling check and 160-count per-servo tracking check before
+any replacement is considered. Rejected candidates never replace the active
+limiter. Repeated identical goals retain the original watchdog and settlement.
+
+Host coverage adds sum4093/4094/4095, small and reversed targets, stationary
+shoulder/other-axis moves, identical goals, one-sided quantization correction,
+150 replacements for each of three speeds and three offsets (1350 total),
+common-fraction verification and intermediate per-axis bounds. Parser/production
+adapter tests verify small retarget admission and rejected offset=2 replacement
+preserving the old move. Observed retarget coupling error <=1 count and maximum
+per-servo increment 5 counts. Physical output remains OFF; mechanical behavior
+and torque sharing are NOT TESTED.

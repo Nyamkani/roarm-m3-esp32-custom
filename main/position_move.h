@@ -39,10 +39,14 @@ inline const char* Name(Status s) {
     }
 }
 inline bool ValidSpeed(int speed) { return speed >= SPEED_MIN && speed <= SPEED_MAX; }
+// Command quantization allowance, NOT a measured mechanical alignment limit.
+inline constexpr int RETARGET_QUANTIZATION_LIMIT = 1;
+enum class StartSource { FEEDBACK, COMMANDED_RETARGET };
 struct Request { Goals goals{}; uint32_t epoch=0; int speed=SPEED_DEFAULT; };
 class Limiter {
 public:
-    bool Begin(const Goals& start,const Goals& goal,int speed,int64_t now) {
+    bool Begin(const Goals& start,const Goals& goal,int speed,int64_t now,
+               StartSource source=StartSource::FEEDBACK) {
         *this=Limiter{};
         if(!ValidSpeed(speed) || now < 0 || !ValidGoals(start) || !ValidGoals(goal)) return false;
         for(unsigned i=0;i<7;++i) {
@@ -51,12 +55,18 @@ public:
         }
         const int offset=std::abs(int(start[1])+start[2]-4094);
         const int da=int(goal[1])-start[1], db=int(goal[2])-start[2];
-        // Reject same-direction or one-sided correction. Do not project the
-        // initial pose onto symmetry. A mismatched pair needs at least ten
-        // 5-count increments of travel on EACH side to distribute correction.
-        if (goal[1]+goal[2]!=4094 || offset>START_COUPLING_LIMIT ||
-            int64_t(da)*db>0 || (offset && (int64_t(da)*db>=0 ||
+        if (goal[1]+goal[2]!=4094 || int64_t(da)*db>0) return false;
+        if (source == StartSource::COMMANDED_RETARGET) {
+            // Only the previous commanded goal may use this quantization rule.
+            // No immediate projection: Begin keeps both starting goals intact.
+            // A stationary axis is allowed for a one-count rounding correction.
+            if (offset > RETARGET_QUANTIZATION_LIMIT) return false;
+        } else {
+            // Preserve measured-start admission: distribute mechanical offset
+            // over substantial opposed travel, never a one-sided alignment.
+            if (offset>START_COUPLING_LIMIT || (offset && (int64_t(da)*db>=0 ||
                 std::min(std::abs(da),std::abs(db)) < 10*MAX_INCREMENT))) return false;
+        }
         start_=current_=start;goal_=goal;speed_=speed;last_us_=now;valid_=true;
         return true;
     }
@@ -68,6 +78,9 @@ public:
         last_us_=now;
         progress_=std::min(int64_t(distance_)*1000000,progress_+std::min<int64_t>(speed_*elapsed,MAX_INCREMENT*1000000LL));
         if(distance_==0) {current_=goal_;return true;}
+        // Opposed signed truncation with a shared fraction keeps a retarget
+        // pair within its initial +/-1 count envelope and exact at the endpoint.
+        // Do not derive one axis by mirroring the other: that would jump at Begin.
         for(unsigned i=0;i<7;++i)
             current_[i]=start_[i]+int64_t(goal_[i]-start_[i])*progress_/(int64_t(distance_)*1000000);
         return true;

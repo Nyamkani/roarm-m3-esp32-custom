@@ -265,7 +265,9 @@ bool MotorInterface::ProcessPositionMove(int64_t now_us)
             }
             position_move::Limiter candidate;
             if (request.timestamp_us>now_us || !stationary ||
-                !candidate.Begin(start,request.data.goals,request.data.speed,now_us)) {
+                !candidate.Begin(start,request.data.goals,request.data.speed,now_us,
+                    move_active_ ? position_move::StartSource::COMMANDED_RETARGET
+                                 : position_move::StartSource::FEEDBACK)) {
                 move_reason_.store("INVALID_START_OR_PATH");
                 move_request_status_.store(position_move::Status::REJECTED);
                 if (!move_active_) move_status_.store(position_move::Status::REJECTED);

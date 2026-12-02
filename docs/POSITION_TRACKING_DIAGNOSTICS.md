@@ -1,5 +1,7 @@
 # Position Tracking Diagnostics (T232)
 
+> **Documentation scope — v0.2.3 (2026-12-02):** Some examples describe prior PARK implementations. Current PARK stage 0 drives ID11+12+13 jointly; ID13 is passive only for the corresponding HOME Shoulder stage. Interpret older T232 run records using their original firmware revision. See [current firmware commands](CURRENT_FIRMWARE_COMMANDS.md) and [documentation index](README.md). Historical details below are retained for traceability.
+
 This is observation only. No extra ST3215 READ/WRITE, goal changes, PID tuning,
 torque changes, timeout changes, or changes to feedback freshness are introduced.
 `servo_goal_readback` is **always null**: UART TX completion is not servo readback.

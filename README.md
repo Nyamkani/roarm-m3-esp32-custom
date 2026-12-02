@@ -6,6 +6,20 @@ Waveshare **RoArm-M3**의 ESP32 제어 보드에서 동작하는 독립적인 **
 
 제조사 펌웨어 대신 직접 작성한 코드로 **6개 관절(7개 물리 서보)의 피드백 수집, 동기 출력, 제어 주기 및 오류 대응**을 관리하는 것이 목적입니다. 최종적으로는 Physical AI 시스템에서 로봇팔의 저수준 제어 인터페이스로 사용합니다.
 
+## Demonstration — v0.2.3 (HOME / PARK)
+
+The following clips preserve the **full recorded sequence**, not just selected highlights. Both are from the supervised v0.2.3 bench setup. The physical motion and GUI display are test evidence, not a safety certification or a demonstration of general T102/T1041 MOVE.
+
+### Real hardware — full HOME/PARK sequence (~29 s)
+
+![RoArm-M3 v0.2.3 physical HOME/PARK demonstration](docs/media/roarm_m3_demo.gif)
+
+### Test GUI — operation states and 3D arm (~37 s)
+
+![RoArm-M3 v0.2.3 test GUI demonstration](docs/media/roarm_m3_screen_demo.gif)
+
+The test GUI displays the servo/operation state and raw-encoder-derived 3D pose; that visualization is not a mechanically calibrated IK/FK accuracy test. General POSITION MOVE remains disabled. See the [current firmware command reference](docs/CURRENT_FIRMWARE_COMMANDS.md) for actual controller behavior and limitations.
+
 ## Current supervised bench status — v0.2.3 (2026-12-02)
 
 > Current firmware source baseline: [`667f7cd`](https://github.com/Nyamkani/roarm-m3-esp32-custom/commit/667f7cd1c64f649bdef8a28c2a1fdba5a85adb39), branch `feature/homing-fsm-gated`. The **authoritative current protocol** is [docs/CURRENT_FIRMWARE_COMMANDS.md](docs/CURRENT_FIRMWARE_COMMANDS.md). Sections below are retained as historical development records; their earlier ID13 PARK, build gates, 3-count ramps and ±15 settle policy are not live settings.

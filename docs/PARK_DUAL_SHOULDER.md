@@ -1,4 +1,4 @@
-# PARK dual shoulder (pre-hardware validation)
+# PARK dual Shoulder — v0.2.3 (supervised bench)
 
 PARK only: PREPARE (phase 0) asynchronously verifies Torque Enable=true for
 ID12 then ID13 using existing Parameter FSM READs. It then captures a fresh
@@ -10,7 +10,7 @@ HOME's passive ID13 procedure and all diagnostic protocols remain unchanged.
 
 ## Entry and movement
 
-v0.2.2 uses a common progress fraction, not instantaneous mirror correction.
+v0.2.3 uses a common progress fraction, not instantaneous mirror correction.
 `park_shoulder_path.h` owns the fixed-memory path. `INITIAL_COUPLING_TOLERANCE=12`
 is a limited trial envelope: observed +9 counts plus 3 counts margin, not a
 mechanically validated tolerance. It is independent of the 5-count ramp and
@@ -65,7 +65,7 @@ SYNC_WRITE with both IDs in one packet and preserves HOME ID13 exclusion.
 Existing HOME, settlement, T232 and T233 host regressions are also required.
 These are software checks, not physical torque or load validation.
 
-## Supervised hardware validation (NOT TESTED)
+## Supervised hardware checklist (original procedure; results recorded below)
 
 1. Support the arm and provide an independent safe shutdown arrangement. Inspect
    ID12/13 directions, mechanical alignment and unloaded travel before motion.
@@ -86,7 +86,7 @@ capture drift, real UART timing, 15s timeout margin and mechanical clearance
 require hardware validation. Register torque verification is not continuous
 hardware torque monitoring. No upload or physical test has been performed.
 
-## v0.2.2 host verification
+## v0.2.3 host verification (developer-reported)
 
 `main/test_park_shoulder_path.cpp` covers initial offsets -12..12, the reported
 3126/977 and 980/3111 starts, excessive offset, same-direction travel, near-goal
@@ -94,5 +94,15 @@ and one-sided rejection, physical range, monotonic progress, <=5 increments and
 exact endpoint. `park_dual_check.py` also executes the actual first-cycle capture
 block. Existing stage settlement tests still require 200ms and final TX evidence.
 Hardware force interaction, extreme-pose clearance, current, oscillation and
-15s timeout margin remain NOT TESTED. Five successful trials of the preceding
-version are user observations, not validation of this new interpolation policy.
+15s timeout margin remain NOT TESTED. Physical observations of the revised interpolation path are recorded below; these trials do not certify torque balance or endurance.
+
+
+## Supervised physical observations (operator reported, 2026-12-02)
+
+- Earlier ID12-only PARK could stop near 1005 when trying to reach goal 1023. After dual ID12/13 drive, around five low-angle PARK trials near ID12≈980 succeeded.
+- Earlier ±5 admission guard rejected start ID12=3126 / ID13=977 (sum 4103, +9) **before Base or Shoulder movement**. This was a preflight guard, not a motion timeout.
+- In v0.2.3, starts around ID12=3126 / ID13=978 (sum around 4104, with variation) were reported **5/5 PASS** with the separate ±12 entry limit and common-progress path.
+- Roughly ten additional HOME/PARK repetitions completed without ERROR. The operator tested for about 20 minutes, then resumed testing roughly an hour later without issue. This is not continuous-hour endurance and the reported groups may overlap.
+- Shaking at maximum extension or goal arrival remains an observed but not isolated hardware/control behavior.
+
+These reports support the tested start poses, not all possible load, current, thermal and collision conditions. **ERROR never guarantees Torque OFF.** Current commands: [CURRENT_FIRMWARE_COMMANDS.md](CURRENT_FIRMWARE_COMMANDS.md).

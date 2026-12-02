@@ -1,5 +1,7 @@
 # ST3215 읽기 전용 레지스터 진단 — T233
 
+> **Documentation scope — v0.2.3 (2026-12-02):** Original DISARMED-only and NOT TESTED subsections describe their development phase. T233 was later used in supervised physical diagnostics for ID12/13 (operator-reported), and current source permits guarded DISARMED/ARMED/ERROR reads. Neither all servo configurations nor bus timing is fully validated. See [current firmware commands](CURRENT_FIRMWARE_COMMANDS.md) and [documentation index](README.md). Historical details below are retained for traceability.
+
 T233은 DISARMED(Torque OFF 검증), ARMED 또는 ERROR 상태에서 서보 내부 설정을 실제 READ로 조회합니다.
 설정 변경, Torque 변경, EEPROM unlock/lock, 이동, 자동 Recovery를 수행하지 않습니다.
 T211/T221/T229/T232와 T232 Recorder는 변경하지 않습니다.

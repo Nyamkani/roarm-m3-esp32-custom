@@ -6,6 +6,41 @@ Waveshare **RoArm-M3**의 ESP32 제어 보드에서 동작하는 독립적인 **
 
 제조사 펌웨어 대신 직접 작성한 코드로 **6개 관절(7개 물리 서보)의 피드백 수집, 동기 출력, 제어 주기 및 오류 대응**을 관리하는 것이 목적입니다. 최종적으로는 Physical AI 시스템에서 로봇팔의 저수준 제어 인터페이스로 사용합니다.
 
+## Demonstration — v0.2.3 (HOME / PARK)
+
+> **Media upload pending:** the full-length GIF files are prepared, but `docs/media/roarm_m3_demo.gif` and `docs/media/roarm_m3_screen_demo.gif` have not yet been uploaded to this branch. The previews below will appear after both binary assets are added at those exact paths.
+
+The following clips preserve the **full recorded sequence**, not just selected highlights. Both are from the supervised v0.2.3 bench setup. The physical motion and GUI display are test evidence, not a safety certification or a demonstration of general T102/T1041 MOVE.
+
+### Real hardware — full HOME/PARK sequence (~29 s)
+
+![RoArm-M3 v0.2.3 physical HOME/PARK demonstration](docs/media/roarm_m3_demo.gif)
+
+### Test GUI — operation states and 3D arm (~37 s)
+
+![RoArm-M3 v0.2.3 test GUI demonstration](docs/media/roarm_m3_screen_demo.gif)
+
+The test GUI displays the servo/operation state and raw-encoder-derived 3D pose; that visualization is not a mechanically calibrated IK/FK accuracy test. General POSITION MOVE remains disabled. See the [current firmware command reference](docs/CURRENT_FIRMWARE_COMMANDS.md) for actual controller behavior and limitations.
+
+## Current supervised bench status — v0.2.3 (2026-12-02)
+
+> Current firmware source baseline: [`667f7cd`](https://github.com/Nyamkani/roarm-m3-esp32-custom/commit/667f7cd1c64f649bdef8a28c2a1fdba5a85adb39), branch `feature/homing-fsm-gated`. The **authoritative current protocol** is [docs/CURRENT_FIRMWARE_COMMANDS.md](docs/CURRENT_FIRMWARE_COMMANDS.md). Sections below are retained as historical development records; their earlier ID13 PARK, build gates, 3-count ramps and ±15 settle policy are not live settings.
+
+- **PARK:** both Shoulder servos ID12/13 Torque ON and synchronized in the same POSITION SYNC_WRITE. Stage order **ID11+12+13 → ID15 → ID16 → ID17 → ID14**; actual goals for IDs 11..17 are `[2047,1023,3071,3024,2047,2047,2047]`.
+- **v0.2.3 Shoulder PARK:** initial `abs(ID12+ID13-4094) ≤ 12` and direction/travel admission checks. First packet holds both actual encoder positions, then common-progress interpolation to 1023/3071; ≤5 counts per servo per eligible update. Running coupling limit ±64, servo tracking limit ±160, PARK watchdog 15s.
+- **HOME:** existing supervised BASE_ONLY/FULL HOME FSM remains, with passive ID13 during the independent Shoulder alignment stage. HOME/PARK are not calibration procedures.
+- **Final settlement:** successful final-goal UART TX, fresh distinct feedback, ±10 counts, raw velocity ±50, position span ≤2 counts and 200ms continuous stable observation.
+- **Operator-reported physical checks:** about 5 low-Shoulder PARK runs (~ID12=980), 5 high-angle PARK runs (~ID12=3126/ID13=978) after the path update, and about 10 additional HOME/PARK runs without reported errors. First ~20-minute test session and resumed testing about 1 hour later were normal. Counts may overlap and do not prove long-duration endurance.
+- **Observation:** shaking near full extension and at target arrival; mechanical/control contribution not yet isolated.
+- **Diagnostics:** T232 tracking history, T233 read-only servo registers in permitted DISARMED/ARMED/ERROR conditions, HOME/PARK BUSY; existing GUI retained.
+- **General MOVE:** T102 (joint angles rad), T1041 (Cartesian xyz mm, orientation rad), IK/FK, JointMapper, snapshots and ST3215 SYNC_WRITE exist, but generic MOVE is intentionally **blocked** pending initialized/calibration authorization and safe target-execution policy.
+- **Responsibility split:** upper KCF will own path, trajectory and Follower; ESP32 will accept validated targets, actuate servo position and report feedback. KCF integration is not yet implemented.
+- **T214 warning:** legacy read-only PARK preview reports ID13=null/ID14=3071, unlike actual physical PARK. Do not treat T214 as authoritative.
+
+**Documents:** [docs index](docs/README.md) · [current commands](docs/CURRENT_FIRMWARE_COMMANDS.md) · [dual PARK path](docs/PARK_DUAL_SHOULDER.md) · [T232](docs/POSITION_TRACKING_DIAGNOSTICS.md) · [T233](docs/ST3215_REGISTER_DIAGNOSTICS.md) · [development history](update.md).
+
+**Historical README sections begin below.** Retained for traceability, not as current operation instructions.
+
 ## Target
 
 - **Robot arm:** Waveshare RoArm-M3

@@ -1,5 +1,7 @@
-
 #pragma once
+
+#include "position_settlement.h"
+#include "park_shoulder_path.h"
 
 #include <cstddef>
 #include <atomic>
@@ -15,8 +17,12 @@
 #include "st3215.h"
 #include "shared_snapshot.h"
 #include "st3215_parameter_fsm.h"
+#include "st3215_register_diagnostics.h"
 #include "pid.h"
 #include "joint_mapper.h"
+#include "calibration_data.h"
+#include "home_safety_config.h"
+#include "position_tracking.h"
 
 
 #include "gpio_config.h"
@@ -49,11 +55,24 @@
 #define MOTOR_CONTROL_MODE MOTOR_CONTROL_POSITION
 
 // 실물 POSITION 명령 출력은 별도로 허용
-#define MOTOR_POSITION_OUTPUT_ENABLE 1 // SUPERVISED BENCH: hold and park only
+#define MOTOR_POSITION_OUTPUT_ENABLE 1 // SUPERVISED BENCH: hold, park and scoped base-only HOME
 #define MOTOR_PHYSICAL_SERVO_ENABLE 1 // SUPERVISED BENCH: explicit physical enable
 // The factory-style parking procedure temporarily releases shoulder ID13.
 // This requires separate supervised mechanical validation before use.
-#define MOTOR_VENDOR_SHOULDER_PARK_ENABLE 0 // temporarily locked after ID12/13 mismatch during real park
+#define MOTOR_VENDOR_SHOULDER_PARK_ENABLE 1 // supervised PARK->HOME hardware test; requires arm support
+// Explicitly gated: actual Home motion has NOT passed physical safety validation.
+#define MOTOR_HOME_EXECUTION_ENABLE 1 // supervised BASE_ONLY physical test branch
+// Independent opt-in for releasing shoulder ID13 and running the full route.
+#define MOTOR_HOME_ALLOW_FULL_EXECUTION 1 // supervised FULL HOME; PARK-only preflight below
+// Only for deterministic HOME logic faults with verified ID13 torque ON,
+// fresh feedback and idle/PROCESS UART ownership. Never for UART faults.
+#define MOTOR_HOME_SAFE_FAULT_HOLD_ENABLE 1
+// Compile Home FSM internals without accepting T217 or transitioning into HOMING.
+#define MOTOR_HOME_COMPILE_CHECK 0 // real BASE_ONLY build; FULL still gated OFF
+
+#if MOTOR_HOME_COMPILE_CHECK && MOTOR_HOME_EXECUTION_ENABLE
+#error "Home compile-check configuration must not enable physical Home execution"
+#endif
 
 #if MOTOR_CONTROL_MODE != MOTOR_CONTROL_PWM && \
     MOTOR_CONTROL_MODE != MOTOR_CONTROL_POSITION
@@ -86,8 +105,9 @@ static constexpr uint8_t SERVO_IDS[MOTOR_COUNT] =
 */
 
 
-#define MOTOR_PERF_LOG_ENABLE 1
+#define MOTOR_PERF_LOG_ENABLE 0 // default: no periodic performance console output
 #define MOTOR_PERF_LOG_PERIOD_US 1000000
+#define MOTOR_POSITION_FB_LOG_ENABLE 0 // default: GUI queries raw feedback via T221
 
 
 // 0: verify operating mode by READ only; never unlock/write EEPROM.
@@ -122,9 +142,19 @@ enum class MotorInterfaceState : uint8_t
     ARMING,
     ARMED,
     PARKING,
+    HOMING,
+    FAULT_HOLD,
     DISARMING,
     BOOT_RECOVERY,
     ERROR
+};
+
+// Read-only operation lifecycle. This is diagnostic bookkeeping, not a safety-rated stop.
+enum class MotorOperation : uint8_t { NONE = 0, PARK = 1, HOME = 2 };
+enum class MotorOperationStatus : uint8_t { IDLE = 0, RUNNING = 1, COMPLETED = 2, INTERRUPTED = 3, FAILED = 4 };
+struct MotorOperationSnapshot {
+    MotorOperation operation;
+    MotorOperationStatus status;
 };
 
 enum class MotorCommState : uint8_t
@@ -171,12 +201,105 @@ class MotorInterface
 public:
     esp_err_t Initialize(const board_handles_t& board);
 
+    // T233 mailbox only; CommandTask never calls ParameterFSM/UART.
+    servo_diagnostics::Status RequestRegisterDiagnostics(uint8_t id, uint32_t& sequence);
+    servo_diagnostics::Snapshot GetRegisterDiagnostics() {
+        servo_diagnostics::Snapshot result{};
+        register_diagnostic_snapshot_.ReadData(result);
+        return result;
+    }
+    bool IsRegisterDiagnosticsBusy() const { return register_diagnostic_busy_.load(); }
     ST3215* GetMotor(size_t index);
     void RequestServoOn();
     void RequestServoOff();
     void RequestServoPark();
+    void RequestServoHome();
+    // ERROR-only supervised recovery request. Never writes servo torque.
+    bool RequestErrorRecovery();
+    // One-stage physical HOME and full HOME require separate explicit scope.
+    enum class HomeScope : uint8_t { BASE_ONLY, FULL };
+    bool RequestServoHomeScoped(HomeScope scope);
+    bool RequestHomeHoldAbort();
+    bool IsHomeExecutionEnabled() const { return MOTOR_HOME_EXECUTION_ENABLE != 0; }
+    bool IsFullHomeExecutionEnabled() const {
+        return MOTOR_HOME_EXECUTION_ENABLE && MOTOR_HOME_ALLOW_FULL_EXECUTION;
+    }
+    bool IsHomeSafeFaultHoldEnabled() const {
+        return MOTOR_HOME_SAFE_FAULT_HOLD_ENABLE != 0;
+    }
+    // Read-only diagnostic: current commanded HOME positions during execution.
+    bool GetHomeTargets(MotorCommandFrame& out) {
+        return home_target_snapshot_.ReadData(out);
+    }
+    tracking::View GetPositionTracking(uint32_t seq = 0, tracking::RecordType type = tracking::RecordType::DETAILED, uint32_t run = 0) {
+        portENTER_CRITICAL(&tracking_mux_);
+        const auto view = tracking_.Read(seq, type, run);
+        portEXIT_CRITICAL(&tracking_mux_);
+        return view;
+    }
+
+    // Explicit supervised in-place Hold test; never runs in ERROR or HOMING.
+    bool RequestCurrentHoldTest();
+    // Supervised simulated fault, accepted only from stationary ARMED.
+    bool RequestFaultHoldBenchTest();
+    bool RequestFaultHoldBenchResume();
+    enum class FaultHoldStatus : uint8_t {
+        IDLE, REQUESTED, WRITE_SENT, STABLE, FAILED
+    };
+    FaultHoldStatus GetFaultHoldStatus() const { return fault_hold_status_.load(); }
+    bool GetFaultHoldTarget(MotorCommandFrame& out) {
+        return fault_hold_target_snapshot_.ReadData(out);
+    }
+    enum class HoldTestStatus : uint8_t {
+        IDLE, PENDING, CAPTURED, WRITE_SENT, FEEDBACK_STABLE, REJECTED, FAILED
+    };
+    HoldTestStatus GetHoldTestStatus() const { return hold_test_status_.load(); }
+    bool GetHoldTestTarget(MotorCommandFrame& out);
+
     MotorInterfaceState GetState() const { return state_public_.load(); }
     bool IsTorqueOffVerified() const { return torque_off_public_.load(); }
+    // Read-only two-pass boot scan (bit 0 = ID11 ... bit 6 = ID17).
+    // Masks are only authoritative if IsBootTorqueScanVerified() is true.
+    bool IsBootTorqueScanVerified() const { return boot_scan_verified_.load(); }
+    uint8_t GetBootTorqueOnMask() const { return boot_torque_on_mask_public_.load(); }
+    uint8_t GetBootModeMismatchMask() const { return boot_mode_mismatch_mask_public_.load(); }
+    // Initialization completion is intentionally false until a future
+    // independently validated calibration/initialization coordinator exists.
+    // This is NOT inferred from an ARM, PARK, or HOME operation result.
+    bool IsInitializationComplete() const { return initialization_complete_.load(); }
+    // Until a mechanical reference/offset has actually been verified,
+    // this stays false. Neither HOME nor PARK is calibration.
+    bool IsCalibrationValid() const { return calibration_valid_.load(); }
+    uint32_t GetCalibrationSchemaVersion() const { return arm_calibration::kSchemaVersion; }
+    bool HasVerifiedCalibrationRecord() const {
+        return calibration_data_.mechanical_reference_verified &&
+               arm_calibration::IsStructurallyValid(calibration_data_);
+    }
+    bool IsHomeDeveloperMode() const { return MOTOR_HOME_DEVELOPMENT_MODE != 0; }
+    bool AreHomeLimitsVerified() const { return home_safety::AllLimitsVerified(); }
+    bool IsFaultHoldOutputEnabled() const { return MOTOR_FAULT_HOLD_OUTPUT_ENABLE != 0; }
+    // Latched diagnostic on ERROR entry. Not an active stop or torque proof.
+    uint32_t GetHomeFaultDiagnostic() const { return home_fault_diagnostic_.load(); }
+    bool CanExecuteMove() const {
+        return GetState() == MotorInterfaceState::ARMED &&
+               IsInitializationComplete() && IsCalibrationValid();
+    }
+    // Historical readback of the last confirmed ID13 torque state during HOME.
+    // Not a real-time torque sensor; UNKNOWN if no confirmation exists.
+    enum class HomeId13Verified : uint8_t { UNKNOWN, OFF, ON };
+    HomeId13Verified GetHomeId13LastVerified() const { return home_id13_verified_.load(); }
+    // Read-only, last observed Home step. 0=NOT_STARTED, 1..10=HomePhase+1,
+    // 11=COMPLETED. Lower byte=phase, upper byte=rest stage (0..3).
+    uint16_t GetHomeProgressSnapshot() const { return home_progress_snapshot_.load(); }
+    // Read-only copy of the last complete seven-servo feedback cycle.
+    // No UART request, command publication, calibration or EEPROM write.
+    bool GetRawEncoderSnapshot(MotorFeedbackFrame& out, int64_t& oldest_age_us);
+
+    MotorOperationSnapshot GetOperationSnapshot() const {
+        const uint16_t packed = operation_snapshot_.load();
+        return {static_cast<MotorOperation>(packed & 0xffu),
+                static_cast<MotorOperationStatus>((packed >> 8) & 0xffu)};
+    }
 
 private:
     static void MainTask(void* arg);
@@ -209,6 +332,14 @@ private:
 
     uint8_t init_mismatch_count_ = 0;
     uint8_t init_torque_on_count_ = 0;
+    uint8_t init_scan_pass_ = 0;
+    uint8_t init_torque_on_mask_ = 0;
+    uint8_t init_mode_mismatch_mask_ = 0;
+    uint8_t init_first_torque_mask_ = 0;
+    uint8_t init_first_mode_mask_ = 0;
+    std::atomic<bool> boot_scan_verified_{false};
+    std::atomic<uint8_t> boot_torque_on_mask_public_{0};
+    std::atomic<uint8_t> boot_mode_mismatch_mask_public_{0};
     bool boot_recheck_mode_after_off_ = false;
 
     void ProcessMotorInitialization();
@@ -251,8 +382,29 @@ private:
     MotorInterfaceState state_ =
         MotorInterfaceState::INIT;
     std::atomic<MotorInterfaceState> state_public_{MotorInterfaceState::INIT};
-    enum class ServoRequest : uint8_t { NONE, ON, OFF, PARK };
+    // Fail-closed across reboot. Do not set true until calibration exists.
+    std::atomic<bool> initialization_complete_{false};
+    std::atomic<bool> calibration_valid_{false};
+    // No trusted calibration input path or persistence yet. Starts empty.
+    const arm_calibration::CalibrationData calibration_data_{};
+    enum class ServoRequest : uint8_t {
+        NONE, ON, OFF, PARK, HOME, HOME_HOLD_ABORT,
+        HOLD_TEST, FAULT_HOLD_TEST, FAULT_HOLD_RESUME,
+        ERROR_RECOVERY
+    };
+    std::atomic<FaultHoldStatus> fault_hold_status_{FaultHoldStatus::IDLE};
+    SharedSnapshot<MotorCommandFrame> fault_hold_target_snapshot_{};
+    uint8_t fault_hold_stable_cycles_ = 0;
+    bool fault_hold_bench_test_ = false;
+    std::atomic<HoldTestStatus> hold_test_status_{HoldTestStatus::IDLE};
+    SharedSnapshot<MotorCommandFrame> hold_test_target_snapshot_{};
+    uint8_t hold_test_stable_cycles_ = 0;
     std::atomic<ServoRequest> servo_request_{ServoRequest::NONE};
+    std::atomic<uint16_t> operation_snapshot_{0}; // operation in low byte, status in high byte
+    void SetOperationSnapshot(MotorOperation operation, MotorOperationStatus status) {
+        operation_snapshot_.store(static_cast<uint16_t>(operation) |
+            (static_cast<uint16_t>(status) << 8));
+    }
 
     MotorCommState comm_state_ =
         MotorCommState::IDLE;
@@ -283,6 +435,8 @@ private:
     void StateArming();
     void StateArmed();
     void StateParking();
+    void StateHoming();
+    void StateFaultHold();
     void StateDisarming();
     void StateError();
     bool PollTorque(bool enabled, bool verify_only);
@@ -295,31 +449,125 @@ private:
     size_t arm_index_ = 0;
     bool arm_busy_ = false;
     bool arm_stop_pending_ = false;
+    // DISARMED ARM preflight retries only while fresh feedback is available.
+    // No torque or goal writes occur during the bounded wait.
+    // Entry-only feedback preflight; never retries after a shoulder torque release.
+    enum class PreflightResult : uint8_t { READY, WAITING, TIMEOUT, REJECTED };
+    PreflightResult CheckEntryFeedback(MotorFeedbackFrame& out, int64_t deadline_us,
+                                       const char* operation);
+    static constexpr int64_t PREFLIGHT_WAIT_US = 500000;
+    bool arm_preview_pending_ = false;
+    int64_t arm_preview_deadline_us_ = 0;
+    int64_t arm_preview_last_check_us_ = 0;
+    static constexpr int64_t ARM_PREVIEW_WAIT_US = 500000;
+    static constexpr int64_t ARM_PREVIEW_RECHECK_US = 20000;
     int64_t arm_start_us_ = 0;
     static constexpr int64_t ARM_TIMEOUT_US = 5000000;
     MotorCommandFrame hold_command_{};
-    enum class ParkPhase : uint8_t { RELEASE_SHOULDER, MOVE, SET_SHOULDER_GOAL, VERIFY_SHOULDER_GOAL, RESTORE_SHOULDER };
-    ParkPhase park_phase_ = ParkPhase::RELEASE_SHOULDER;
+    enum class ParkPhase : uint8_t { PREPARE, MOVE };
+    ParkPhase park_phase_ = ParkPhase::PREPARE;
     bool park_busy_ = false;
     bool park_stop_pending_ = false;
     MotorCommandFrame park_command_{};
     bool park_command_initialized_ = false;
     bool park_goal_busy_ = false;
-    uint16_t park_shoulder_hold_count_ = 0;
+    uint8_t park_torque_verified_ = 0;
+    bool park_seed_pending_ = false;
+    park_shoulder::Path park_shoulder_path_;
     int64_t park_last_goal_us_ = 0;
     static constexpr int64_t PARK_GOAL_PERIOD_US = 10000;
     static constexpr int32_t PARK_MAX_TRACKING_ERROR = 160;
     static constexpr int32_t PARK_SHOULDER_COUPLING_TOLERANCE = 64;
+    int64_t park_preflight_deadline_us_ = 0;
     int64_t park_start_us_ = 0;
     uint8_t park_stable_count_ = 0;
-    uint8_t park_stage_ = 0; // base/shoulder -> wrist -> roll -> elbow -> gripper
+    uint8_t park_stage_ = 0; // base/shoulder -> wrist -> roll -> gripper -> elbow
     static constexpr int64_t PARK_TIMEOUT_US = 15000000;
-    static constexpr int32_t PARK_STEP_COUNTS = 3;
+    // Experimental shared HOME/PARK ramp increment; period remains 10 ms.
+    static constexpr int32_t HOME_PARK_STEP_COUNTS = 5;
+    // Elbow (ID14) parking clearance: 3039 - 15 counts, to reduce
+    // gripper contact when torque is released. Validate on hardware.
+    static constexpr int16_t PARK_ELBOW_OFFSET = -15;
     static constexpr int16_t PARK_GOALS[MOTOR_COUNT] =
-        {2047, 1023, -1, 3071, 2047, 2047, 2047};
+        {2047, 1023, 3071, static_cast<int16_t>(3039 + PARK_ELBOW_OFFSET),
+         2047, 2047, 2047};
     bool PollArmPositionChecks();
     bool PollParkShoulder(bool enabled);
     bool IsParkStageServo(size_t index) const;
+    bool IsHomeStageServo(size_t index) const;
+    // ID14 pre-shoulder clearance move is NOT enabled: no mechanically
+    // validated clearance target exists. Do not substitute HOME_GOALS[3].
+    // Keep existing phase codes until a validated target/stage is implemented.
+    enum class HomePhase : uint8_t {
+        PREPARE, MOVE_BASE, RELEASE_SHOULDER, MOVE_SHOULDER, SETTLE_SHOULDER,
+        SET_SHOULDER_GOAL, VERIFY_SHOULDER_GOAL,
+        VERIFY_SHOULDER_POSITION, RESTORE_SHOULDER, MOVE_REST
+    };
+    HomePhase home_phase_ = HomePhase::PREPARE;
+    int64_t home_preflight_deadline_us_ = 0;
+    void PublishHomeProgress() {
+        home_progress_snapshot_.store(
+            static_cast<uint16_t>(static_cast<uint8_t>(home_phase_) + 1u) |
+            (static_cast<uint16_t>(home_stage_) << 8));
+    }
+    MotorCommandFrame home_command_{};
+    SharedSnapshot<MotorCommandFrame> home_target_snapshot_{};
+    std::atomic<HomeScope> home_scope_requested_{HomeScope::BASE_ONLY};
+    HomeScope home_scope_active_ = HomeScope::BASE_ONLY;
+    bool home_abort_hold_pending_ = false;
+    bool TryEnterHomeFaultHold(const MotorFeedbackFrame& feedback,
+                               bool operator_abort = false);
+    bool TryEnterHomeFaultHoldFromSnapshot(bool operator_abort = false);
+    bool home_command_initialized_ = false;
+    bool home_busy_ = false;
+    bool home_stop_pending_ = false;
+    std::atomic<HomeId13Verified> home_id13_verified_{HomeId13Verified::UNKNOWN};
+    std::atomic<uint16_t> home_progress_snapshot_{0};
+    // bit0=last failure happened in HOMING, bit1=fresh feedback at failure,
+    // bit2=ID13 last verified OFF, bits8..15=HomePhase+1, bits16..23=ID13 verification.
+    std::atomic<uint32_t> home_fault_diagnostic_{0};
+    uint8_t home_stage_ = 0;
+    std::atomic<bool> register_diagnostic_busy_{false};
+    std::atomic<uint8_t> register_diagnostic_request_{0};
+    uint32_t register_diagnostic_sequence_ = 0; // CommandTask sole writer
+    SharedSnapshot<servo_diagnostics::Snapshot> register_diagnostic_snapshot_{};
+    servo_diagnostics::Reader register_diagnostic_reader_{};
+    bool ProcessRegisterDiagnostics();
+    tracking::Recorder tracking_{};
+    portMUX_TYPE tracking_mux_ = portMUX_INITIALIZER_UNLOCKED;
+    tracking::Reason tracking_reason_ = tracking::Reason::NONE;
+    void RecordPositionTracking(bool force = false, bool terminal = false,
+                                bool freeze = false, bool events_only = false);
+    position_settlement::Observer position_settlement_{};
+    bool position_settled_ = false;
+    bool EvaluatePositionSettlement(const MotorCommandFrame& goals, uint8_t mask);
+    void ResetPositionSettlement() { position_settlement_.Reset(); position_settled_ = false; }
+    uint8_t home_stable_count_ = 0;
+    uint16_t home_shoulder_goal_ = 0;
+    int64_t home_start_us_ = 0;
+    int64_t home_shoulder_settle_us_ = 0;
+    int64_t home_last_goal_us_ = 0;
+    // Stage watchdog: reset on HomePhase or MOVE_REST joint change.
+    HomePhase home_watchdog_phase_ = HomePhase::PREPARE;
+    uint8_t home_watchdog_stage_ = 0;
+    int64_t home_watchdog_start_us_ = 0;
+    static constexpr int64_t HOME_MAX_TOTAL_US = 480000000; // 8 min hard upper bound
+    static constexpr int64_t HOME_MOVE_STAGE_TIMEOUT_US = 90000000; // 90 s per joint
+    static constexpr int64_t HOME_PARAMETER_TIMEOUT_US = 5000000; // 5 s
+    static constexpr int64_t HOME_SETTLE_TIMEOUT_US = 3000000; // 3 s
+    // User-verified physical HOME pose from seven raw ST3215 encoders.
+    // This is a pose reference, separate from vendor PARK goals.
+    static constexpr int16_t HOME_REFERENCE_RAW[MOTOR_COUNT] =
+        {2043, 1703, 2386, 2927, 1549, 2048, 2046};
+    // ID13 is mechanically coupled and must NOT be driven while torque OFF.
+    static constexpr int16_t HOME_GOALS[MOTOR_COUNT] =
+        {2043, 1703, -1, 2927, 1549, 2048, 2046};
+    static constexpr int32_t HOME_ID13_REFERENCE_TOLERANCE = 20;
+    // Temporary physical test constraints: FULL HOME must begin at the
+    // verified vendor PARK pose, not from an arbitrary unknown pose.
+    static constexpr int32_t HOME_PARK_START_TOLERANCE = 40;
+    static constexpr int32_t HOME_SHOULDER_CORRIDOR_MARGIN = 30;
+    static constexpr int32_t HOME_PARK_ID13_RAW = 4094 - PARK_GOALS[1];
 
     void CommIdle();
     void CommSendRequest();
@@ -366,6 +614,9 @@ public:
     // Read-only ARM dry-run: fresh feedback and near-zero servo velocity.
     // Not a physical torque safety guarantee.
     bool PreviewPositionArm(MotorCommandFrame& hold);
+
+    // Read-only Home preflight. Does not change goal, calibration, or servo state.
+    bool PreviewPositionHome(MotorCommandFrame& home);
 
 private:
     MotorFeedbackFrame cycle_feedback_{};

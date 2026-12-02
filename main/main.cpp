@@ -4,8 +4,10 @@
 #include "pins.h"
 
 #include <cstddef>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <unistd.h>
 
 #include "cJSON.h"
@@ -14,6 +16,12 @@
 #include "freertos/task.h"
 
 static const char* TAG = "app_main";
+
+// Default console mode for a future GUI: keep JSON replies readable.
+// ERROR remains visible for supervised fault diagnosis; set to INFO when debugging.
+#ifndef ARM_CONSOLE_LOG_LEVEL
+#define ARM_CONSOLE_LOG_LEVEL ESP_LOG_ERROR
+#endif
 
 namespace {
 
@@ -48,10 +56,65 @@ const char* MotorStateToString(MotorInterfaceState state)
         case MotorInterfaceState::ARMING:     return "ARMING";
         case MotorInterfaceState::ARMED:      return "ARMED";
         case MotorInterfaceState::PARKING:    return "PARKING";
+        case MotorInterfaceState::HOMING:     return "HOMING";
+        case MotorInterfaceState::FAULT_HOLD: return "FAULT_HOLD";
         case MotorInterfaceState::DISARMING:  return "DISARMING";
         case MotorInterfaceState::BOOT_RECOVERY: return "BOOT_RECOVERY";
         case MotorInterfaceState::ERROR:      return "ERROR";
         default:                              return "UNKNOWN";
+    }
+}
+
+const char* OperationToString(MotorOperation operation) {
+    switch (operation) {
+        case MotorOperation::NONE: return "NONE";
+        case MotorOperation::PARK: return "PARK";
+        case MotorOperation::HOME: return "HOME";
+        default: return "UNKNOWN";
+    }
+}
+
+const char* HomePhaseToString(uint8_t phase, uint8_t stage) {
+    switch (phase) {
+        case 0: return "NOT_STARTED";
+        case 1: return "PREPARE";
+        case 2: return "MOVE_BASE";
+        case 3: return "RELEASE_SHOULDER";
+        case 4: return "MOVE_SHOULDER";
+        case 5: return "SETTLE_SHOULDER";
+        case 6: return "SET_SHOULDER_GOAL";
+        case 7: return "VERIFY_SHOULDER_GOAL";
+        case 8: return "VERIFY_SHOULDER_POSITION";
+        case 9: return "RESTORE_SHOULDER";
+        case 10:
+            switch (stage) {
+                case 0: return "MOVE_ELBOW";
+                case 1: return "MOVE_WRIST";
+                case 2: return "MOVE_ROLL";
+                case 3: return "MOVE_GRIPPER";
+                default: return "MOVE_REST_UNKNOWN";
+            }
+        case 11: return "COMPLETED";
+        default: return "UNKNOWN";
+    }
+}
+
+const char* HomeId13VerifiedToString(MotorInterface::HomeId13Verified state) {
+    switch (state) {
+        case MotorInterface::HomeId13Verified::OFF: return "OFF";
+        case MotorInterface::HomeId13Verified::ON: return "ON";
+        default: return "UNKNOWN";
+    }
+}
+
+const char* OperationStatusToString(MotorOperationStatus status) {
+    switch (status) {
+        case MotorOperationStatus::IDLE: return "IDLE";
+        case MotorOperationStatus::RUNNING: return "RUNNING";
+        case MotorOperationStatus::COMPLETED: return "COMPLETED";
+        case MotorOperationStatus::INTERRUPTED: return "INTERRUPTED";
+        case MotorOperationStatus::FAILED: return "FAILED";
+        default: return "UNKNOWN";
     }
 }
 
@@ -66,6 +129,63 @@ void HandleJsonLine(const char* json) {
 
     const cJSON* type = cJSON_GetObjectItemCaseSensitive(root, "T");
 
+    // T233: submit a read-only mailbox request, or retrieve its memory snapshot.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) && type->valuedouble == 233.0) {
+        const cJSON* id = cJSON_GetObjectItemCaseSensitive(root, "id");
+        bool valid = true;
+        unsigned fields = 0;
+        for (const cJSON* field = root->child; field; field = field->next) {
+            ++fields;
+            if (!field->string || (std::strcmp(field->string,"T") && std::strcmp(field->string,"id"))) valid = false;
+        }
+        valid = valid && fields == (id ? 2u : 1u) && (!id || (cJSON_IsNumber(id) &&
+            std::isfinite(id->valuedouble) && id->valuedouble >= 11 && id->valuedouble <= 17 &&
+            std::floor(id->valuedouble) == id->valuedouble));
+        const uint8_t servo = valid && id ? static_cast<uint8_t>(id->valuedouble) : 0;
+        const bool submit = id != nullptr;
+        cJSON_Delete(root);
+        if (!valid) { std::puts("{\"T\":233,\"ok\":false,\"status\":\"INVALID_REQUEST\"}"); return; }
+        if (submit) {
+            uint32_t sequence = 0;
+            const auto result = motor_interface.RequestRegisterDiagnostics(servo, sequence);
+            std::printf("{\"T\":233,\"ok\":%s,\"id\":%u,\"request_seq\":%lu,\"status\":\"%s\",\"timestamp_us\":%lld}\n",
+                result == servo_diagnostics::Status::ACCEPTED ? "true":"false", unsigned(servo),
+                (unsigned long)sequence, servo_diagnostics::Name(result), (long long)esp_timer_get_time());
+        } else {
+            const auto snapshot = motor_interface.GetRegisterDiagnostics();
+            char output[servo_diagnostics::JSON_CAPACITY];
+            if (servo_diagnostics::Format(snapshot, output, sizeof(output))) std::puts(output);
+            else std::puts("{\"T\":233,\"ok\":false,\"status\":\"FORMAT_ERROR\"}");
+        }
+        return;
+    }
+
+    // T232: one stored position-tracking sample. No ServoTask request/UART1 IO.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) && type->valuedouble == 232.0)
+    {
+        const cJSON* sequence = cJSON_GetObjectItemCaseSensitive(root, "seq");
+        bool valid = !sequence || (cJSON_IsNumber(sequence) &&
+            std::isfinite(sequence->valuedouble) && sequence->valuedouble >= 0 &&
+            sequence->valuedouble <= 4294967295.0 &&
+            std::floor(sequence->valuedouble) == sequence->valuedouble);
+        const uint32_t seq = valid && sequence ? static_cast<uint32_t>(sequence->valuedouble) : 0;
+        const cJSON* record = cJSON_GetObjectItemCaseSensitive(root, "record_type");
+        const bool longitudinal = cJSON_IsString(record) && std::strcmp(record->valuestring, "long_term") == 0;
+        valid = valid && (!record || longitudinal || (cJSON_IsString(record) && std::strcmp(record->valuestring, "detailed") == 0));
+        const cJSON* requested_run = cJSON_GetObjectItemCaseSensitive(root, "run");
+        valid = valid && (!requested_run || (cJSON_IsNumber(requested_run) &&
+            std::isfinite(requested_run->valuedouble) && requested_run->valuedouble >= 0 &&
+            requested_run->valuedouble <= 4294967295.0 && std::floor(requested_run->valuedouble) == requested_run->valuedouble));
+        const uint32_t run = valid && requested_run ? static_cast<uint32_t>(requested_run->valuedouble) : 0;
+        cJSON_Delete(root);
+        if (!valid) { std::puts("{\"T\":232,\"ok\":false,\"error\":\"invalid_sequence\"}"); return; }
+        const auto view = motor_interface.GetPositionTracking(seq, longitudinal ? tracking::RecordType::LONG_TERM : tracking::RecordType::DETAILED, run);
+        char output[2048];
+        if (tracking::Format(view, output, sizeof(output))) std::puts(output);
+        else std::puts("{\"T\":232,\"ok\":false,\"error\":\"format_overflow\"}");
+        return;
+    }
+
 
     // T=211: Custom diagnostic status request
     if (cJSON_IsObject(root) &&
@@ -77,6 +197,17 @@ void HandleJsonLine(const char* json) {
         const MotorInterfaceState state =
             motor_interface.GetState();
 
+        const MotorOperationSnapshot operation = motor_interface.GetOperationSnapshot();
+        const char* motion_state =
+            state == MotorInterfaceState::PARKING ? "PARKING" :
+            state == MotorInterfaceState::HOMING ? "HOMING" :
+            state == MotorInterfaceState::FAULT_HOLD ? "FAULT_HOLD" :
+            state == MotorInterfaceState::DISARMING ? "STOPPING" :
+            (state == MotorInterfaceState::ARMED || state == MotorInterfaceState::DISARMED) ? "IDLE" : "UNAVAILABLE";
+
+        const uint16_t home_progress = motor_interface.GetHomeProgressSnapshot();
+        const uint8_t home_phase_code = static_cast<uint8_t>(home_progress & 0xffu);
+        const uint8_t home_stage = static_cast<uint8_t>((home_progress >> 8) & 0xffu);
         JointAngles feedback{};
         const bool feedback_valid =
             motor_interface.GetJointFeedback(feedback);
@@ -84,21 +215,39 @@ void HandleJsonLine(const char* json) {
         std::printf(
             "{\"T\":211,"
             "\"state\":\"%s\","
+            "\"motion_state\":\"%s\","
+            "\"operation\":\"%s\","
+            "\"operation_status\":\"%s\","
+            "\"home_id13_last_verified\":\"%s\","
+            "\"home_phase\":\"%s\","
+            "\"home_phase_code\":%u,"
             "\"feedback_valid\":%s,"
             "\"torque_write_enabled\":%s,"
             "\"pwm_output_enabled\":%s,"
             "\"position_output_enabled\":%s,"
             "\"physical_servo_enabled\":%s,"
             "\"torque_off_verified\":%s,"
+            "\"initialization_complete\":%s,"
+            "\"calibration_valid\":%s,"
+            "\"move_allowed\":%s,"
             "\"vendor_park_enabled\":%s,"
             "\"control_mode\":\"%s\"}\n",
             MotorStateToString(state),
+            motion_state,
+            OperationToString(operation.operation),
+            OperationStatusToString(operation.status),
+            HomeId13VerifiedToString(motor_interface.GetHomeId13LastVerified()),
+            HomePhaseToString(home_phase_code, home_stage),
+            static_cast<unsigned>(home_phase_code),
             feedback_valid ? "true" : "false",
             MOTOR_TORQUE_WRITE_ENABLE ? "true" : "false",
             MOTOR_PWM_OUTPUT_ENABLE ? "true" : "false",
             MOTOR_POSITION_OUTPUT_ENABLE ? "true" : "false",
             MOTOR_PHYSICAL_SERVO_ENABLE ? "true" : "false",
             motor_interface.IsTorqueOffVerified() ? "true" : "false",
+            motor_interface.IsInitializationComplete() ? "true" : "false",
+            motor_interface.IsCalibrationValid() ? "true" : "false",
+            motor_interface.CanExecuteMove() ? "true" : "false",
             MOTOR_VENDOR_SHOULDER_PARK_ENABLE ? "true" : "false",
             MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION ? "POSITION" : "PWM"
         );
@@ -106,6 +255,309 @@ void HandleJsonLine(const char* json) {
         return;
     }
 
+
+    // T=230: last verified read-only boot scan; bit 0=ID11, bit 6=ID17.
+    // A scan with invalid communication or mismatched passes is not trusted.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) &&
+        type->valuedouble == 230.0)
+    {
+        cJSON_Delete(root);
+        std::printf(
+            "{\"T\":230,\"scan_verified\":%s,"
+            "\"torque_on_mask\":%u,\"mode_mismatch_mask\":%u,"
+            "\"servo_ids\":[11,12,13,14,15,16,17],"
+            "\"torque_state_current\":false}\n",
+            motor_interface.IsBootTorqueScanVerified() ? "true" : "false",
+            static_cast<unsigned>(motor_interface.GetBootTorqueOnMask()),
+            static_cast<unsigned>(motor_interface.GetBootModeMismatchMask()));
+        return;
+    }
+
+    // T=219: read-only initialization readiness status for SBC-KCF.
+    // Phase 1 has no calibration or initialization execution; fail closed.
+    if (cJSON_IsObject(root) &&
+        cJSON_IsNumber(type) &&
+        type->valuedouble == 219.0)
+    {
+        cJSON_Delete(root);
+        std::printf(
+            "{\"T\":219,\"initialization_status\":\"NOT_INITIALIZED\","
+            "\"initialization_complete\":%s,"
+            "\"calibration_valid\":%s,"
+            "\"move_allowed\":%s,"
+            "\"execution_enabled\":false}\n",
+            motor_interface.IsInitializationComplete() ? "true" : "false",
+            motor_interface.IsCalibrationValid() ? "true" : "false",
+            motor_interface.CanExecuteMove() ? "true" : "false");
+        return;
+    }
+
+    // T=220: read-only calibration metadata; no inferred encoder zeros.
+    // A default-constructed record is unverified. No EEPROM/NVS/motion.
+    if (cJSON_IsObject(root) &&
+        cJSON_IsNumber(type) &&
+        type->valuedouble == 220.0)
+    {
+        cJSON_Delete(root);
+        std::printf(
+            "{\"T\":220,\"schema_version\":%lu,"
+            "\"calibration_valid\":%s,"
+            "\"record_verified\":%s,"
+            "\"persisted\":false,"
+            "\"zero_raw\":[null,null,null,null,null,null,null],"
+            "\"direction\":[null,null,null,null,null,null,null],"
+            "\"raw_limits\":[null,null,null,null,null,null,null],"
+            "\"shoulder_pair_sum_raw\":null}\n",
+            static_cast<unsigned long>(motor_interface.GetCalibrationSchemaVersion()),
+            motor_interface.IsCalibrationValid() ? "true" : "false",
+            motor_interface.HasVerifiedCalibrationRecord() ? "true" : "false");
+        return;
+    }
+
+    // T=222: read-only HOME safety policy and latched fault diagnostic.
+    // A fault snapshot is historical, not permission to re-enable torque.
+    if (cJSON_IsObject(root) &&
+        cJSON_IsNumber(type) &&
+        type->valuedouble == 222.0)
+    {
+        cJSON_Delete(root);
+        const uint32_t fault = motor_interface.GetHomeFaultDiagnostic();
+        const bool fault_recorded = (fault & 1u) != 0u;
+        const bool feedback_was_fresh = (fault & 2u) != 0u;
+        const bool id13_last_off = (fault & 4u) != 0u;
+        const unsigned fault_phase = static_cast<unsigned>((fault >> 8) & 0xffu);
+        const unsigned id13_state = static_cast<unsigned>((fault >> 16) & 0xffu);
+        std::printf(
+            "{\"T\":222,\"development_mode\":%s,"
+            "\"joint_limits_verified\":%s,"
+            "\"fault_hold_output_enabled\":%s,"
+            "\"fault_hold_bench_enabled\":true,"
+            "\"home_execution_enabled\":%s,"
+            "\"full_home_execution_enabled\":%s,"
+            "\"home_safe_fault_hold_enabled\":%s,"
+            "\"fault_recorded\":%s,"
+            "\"feedback_fresh_at_fault\":%s,"
+            "\"id13_last_verified_off_at_fault\":%s,"
+            "\"fault_home_phase_code\":%u,"
+            "\"fault_id13_last_verified_code\":%u}\n",
+            motor_interface.IsHomeDeveloperMode() ? "true" : "false",
+            motor_interface.AreHomeLimitsVerified() ? "true" : "false",
+            motor_interface.IsFaultHoldOutputEnabled() ? "true" : "false",
+            motor_interface.IsHomeExecutionEnabled() ? "true" : "false",
+            motor_interface.IsFullHomeExecutionEnabled() ? "true" : "false",
+            motor_interface.IsHomeSafeFaultHoldEnabled() ? "true" : "false",
+            fault_recorded ? "true" : "false",
+            feedback_was_fresh ? "true" : "false",
+            id13_last_off ? "true" : "false",
+            fault_phase, id13_state);
+        return;
+    }
+
+    // T231: ERROR-only explicit diagnostic recovery (no servo writes).
+    // Accepted means rescan requested, NOT physically recovered. INIT will
+    // double-scan servo torque and route retained torque to BOOT_RECOVERY.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) &&
+        type->valuedouble == 231.0)
+    {
+        const cJSON* cmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+        const bool valid = cJSON_IsNumber(cmd) && cmd->valuedouble == 1.0;
+        cJSON_Delete(root);
+        const bool accepted = valid && motor_interface.RequestErrorRecovery();
+        std::printf("{\"T\":231,\"ok\":%s,\"status\":\"%s\"}\n",
+            accepted ? "true" : "false",
+            !valid ? "invalid_command" :
+            accepted ? "accepted" : "motor_unavailable");
+        return;
+    }
+
+    // T225: supervised FAULT_HOLD bench entry; creates no fault in UART.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) &&
+        type->valuedouble == 225.0)
+    {
+        const cJSON* cmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+        const bool valid = cJSON_IsNumber(cmd) && cmd->valuedouble == 1.0;
+        cJSON_Delete(root);
+        const bool accepted = valid && motor_interface.RequestFaultHoldBenchTest();
+        std::printf("{\"T\":225,\"ok\":%s,\"status\":\"%s\"}\n",
+            accepted ? "true" : "false",
+            !valid ? "invalid_command" :
+            accepted ? "accepted" : "motor_unavailable");
+        return;
+    }
+
+    // T226: supervised explicit recovery from BENCH-only FAULT_HOLD.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) &&
+        type->valuedouble == 226.0)
+    {
+        const cJSON* cmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+        const bool valid = cJSON_IsNumber(cmd) && cmd->valuedouble == 1.0;
+        cJSON_Delete(root);
+        const bool accepted = valid && motor_interface.RequestFaultHoldBenchResume();
+        std::printf("{\"T\":226,\"ok\":%s,\"status\":\"%s\"}\n",
+            accepted ? "true" : "false",
+            !valid ? "invalid_command" :
+            accepted ? "accepted" : "motor_unavailable");
+        return;
+    }
+
+    // T227: diagnostics for supervised FAULT_HOLD bench lifecycle.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) &&
+        type->valuedouble == 227.0)
+    {
+        cJSON_Delete(root);
+        const auto result = motor_interface.GetFaultHoldStatus();
+        const char* status = "UNKNOWN";
+        switch (result)
+        {
+            case MotorInterface::FaultHoldStatus::IDLE: status = "IDLE"; break;
+            case MotorInterface::FaultHoldStatus::REQUESTED: status = "REQUESTED"; break;
+            case MotorInterface::FaultHoldStatus::WRITE_SENT: status = "WRITE_SENT"; break;
+            case MotorInterface::FaultHoldStatus::STABLE: status = "STABLE"; break;
+            case MotorInterface::FaultHoldStatus::FAILED: status = "FAILED"; break;
+        }
+        MotorCommandFrame target{};
+        const bool target_valid = motor_interface.GetFaultHoldTarget(target);
+        std::printf(
+            "{\"T\":227,\"status\":\"%s\",\"target_valid\":%s,"
+            "\"targets\":[%d,%d,%d,%d,%d,%d,%d]}\n",
+            status, target_valid ? "true" : "false",
+            static_cast<int>(target.motors[0].target_position),
+            static_cast<int>(target.motors[1].target_position),
+            static_cast<int>(target.motors[2].target_position),
+            static_cast<int>(target.motors[3].target_position),
+            static_cast<int>(target.motors[4].target_position),
+            static_cast<int>(target.motors[5].target_position),
+            static_cast<int>(target.motors[6].target_position));
+        return;
+    }
+
+    // T=223: explicitly re-capture CURRENT raw position as Hold target.
+    // Available only in ARMED with fresh stationary feedback and paired
+    // shoulder. It does not ARM, HOME, calibrate, or enable ordinary MOVE.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) &&
+        type->valuedouble == 223.0)
+    {
+        const cJSON* cmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+        const bool valid_cmd = cJSON_IsNumber(cmd) && cmd->valuedouble == 1.0;
+        cJSON_Delete(root);
+        if (!valid_cmd)
+        {
+            std::puts("{\"T\":223,\"ok\":false,\"error\":\"invalid_command\"}");
+            return;
+        }
+        const bool accepted = motor_interface.RequestCurrentHoldTest();
+        std::printf("{\"T\":223,\"ok\":%s,\"status\":\"%s\"}\n",
+            accepted ? "true" : "false",
+            accepted ? "accepted" : "motor_unavailable");
+        return;
+    }
+
+    // T=224: read-only result of the explicit in-place Hold test.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) &&
+        type->valuedouble == 224.0)
+    {
+        cJSON_Delete(root);
+        const auto status = motor_interface.GetHoldTestStatus();
+        const char* label = "UNKNOWN";
+        switch (status)
+        {
+            case MotorInterface::HoldTestStatus::IDLE: label = "IDLE"; break;
+            case MotorInterface::HoldTestStatus::PENDING: label = "PENDING"; break;
+            case MotorInterface::HoldTestStatus::CAPTURED: label = "CAPTURED"; break;
+            case MotorInterface::HoldTestStatus::WRITE_SENT: label = "WRITE_SENT"; break;
+            case MotorInterface::HoldTestStatus::FEEDBACK_STABLE: label = "FEEDBACK_STABLE"; break;
+            case MotorInterface::HoldTestStatus::REJECTED: label = "REJECTED"; break;
+            case MotorInterface::HoldTestStatus::FAILED: label = "FAILED"; break;
+        }
+        MotorCommandFrame target{};
+        const bool target_valid = motor_interface.GetHoldTestTarget(target);
+        std::printf(
+            "{\"T\":224,\"status\":\"%s\",\"target_valid\":%s,"
+            "\"targets\":[%d,%d,%d,%d,%d,%d,%d]}\n",
+            label, target_valid ? "true" : "false",
+            static_cast<int>(target.motors[0].target_position),
+            static_cast<int>(target.motors[1].target_position),
+            static_cast<int>(target.motors[2].target_position),
+            static_cast<int>(target.motors[3].target_position),
+            static_cast<int>(target.motors[4].target_position),
+            static_cast<int>(target.motors[5].target_position),
+            static_cast<int>(target.motors[6].target_position));
+        return;
+    }
+
+    // T=229: read-only HOME goal tracking and fault-hold status.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) &&
+        type->valuedouble == 229.0)
+    {
+        cJSON_Delete(root);
+        MotorCommandFrame home{};
+        const bool target_valid = motor_interface.GetHomeTargets(home);
+        const auto status = motor_interface.GetFaultHoldStatus();
+        const char* fault_status = status == MotorInterface::FaultHoldStatus::IDLE ? "IDLE" :
+            status == MotorInterface::FaultHoldStatus::REQUESTED ? "REQUESTED" :
+            status == MotorInterface::FaultHoldStatus::WRITE_SENT ? "WRITE_SENT" :
+            status == MotorInterface::FaultHoldStatus::STABLE ? "STABLE" : "FAILED";
+        const auto operation = motor_interface.GetOperationSnapshot();
+        const uint16_t progress = motor_interface.GetHomeProgressSnapshot();
+        std::printf(
+            "{\"T\":229,\"state\":\"%s\",\"operation\":\"%s\","
+            "\"operation_status\":\"%s\",\"home_phase_code\":%u,"
+            "\"home_stage\":%u,\"home_target_valid\":%s,"
+            "\"home_targets\":[%d,%d,%d,%d,%d,%d,%d],"
+            "\"fault_hold_status\":\"%s\"}\n",
+            MotorStateToString(motor_interface.GetState()),
+            OperationToString(operation.operation),
+            OperationStatusToString(operation.status),
+            static_cast<unsigned>(progress & 0xffu),
+            static_cast<unsigned>((progress >> 8) & 0xffu),
+            target_valid ? "true" : "false",
+            static_cast<int>(home.motors[0].target_position),
+            static_cast<int>(home.motors[1].target_position),
+            static_cast<int>(home.motors[2].target_position),
+            static_cast<int>(home.motors[3].target_position),
+            static_cast<int>(home.motors[4].target_position),
+            static_cast<int>(home.motors[5].target_position),
+            static_cast<int>(home.motors[6].target_position),
+            fault_status);
+        return;
+    }
+
+    // T=221: last completed, freshness-validated raw encoder readings.
+    // No new servo read request is made here. Only snapshot inspection.
+    if (cJSON_IsObject(root) &&
+        cJSON_IsNumber(type) &&
+        type->valuedouble == 221.0)
+    {
+        cJSON_Delete(root);
+        MotorFeedbackFrame raw{};
+        int64_t oldest_age_us = -1;
+        if (!motor_interface.GetRawEncoderSnapshot(raw, oldest_age_us))
+        {
+            std::puts("{\"T\":221,\"ok\":false,\"error\":\"raw_feedback_unavailable\"}");
+            return;
+        }
+        std::printf(
+            "{\"T\":221,\"ok\":true,\"servo_ids\":[11,12,13,14,15,16,17],"
+            "\"positions\":[%d,%d,%d,%d,%d,%d,%d],"
+            "\"velocities\":[%d,%d,%d,%d,%d,%d,%d],"
+            "\"oldest_age_us\":%lld}\n",
+            static_cast<int>(raw.motors[0].position),
+            static_cast<int>(raw.motors[1].position),
+            static_cast<int>(raw.motors[2].position),
+            static_cast<int>(raw.motors[3].position),
+            static_cast<int>(raw.motors[4].position),
+            static_cast<int>(raw.motors[5].position),
+            static_cast<int>(raw.motors[6].position),
+            static_cast<int>(raw.motors[0].velocity),
+            static_cast<int>(raw.motors[1].velocity),
+            static_cast<int>(raw.motors[2].velocity),
+            static_cast<int>(raw.motors[3].velocity),
+            static_cast<int>(raw.motors[4].velocity),
+            static_cast<int>(raw.motors[5].velocity),
+            static_cast<int>(raw.motors[6].velocity),
+            static_cast<long long>(oldest_age_us));
+        return;
+    }
 
     // T=212: read-only POSITION hold preflight; no target publication.
     if (cJSON_IsObject(root) &&
@@ -200,6 +652,32 @@ void HandleJsonLine(const char* json) {
         return;
     }
 
+    // T=216: Home preview (read-only). Actual Homing FSM is not enabled.
+    if (cJSON_IsObject(root) &&
+        cJSON_IsNumber(type) &&
+        type->valuedouble == 216.0)
+    {
+        cJSON_Delete(root);
+        MotorCommandFrame home{};
+        if (!motor_interface.PreviewPositionHome(home))
+        {
+            std::puts("{\"T\":216,\"ok\":false,\"error\":\"home_preflight_failed\"}");
+            return;
+        }
+        std::printf(
+            "{\"T\":216,\"ok\":true,\"dry_run\":true,"
+            "\"servo_write_enabled\":false,"
+            "\"calibration_enabled\":false,"
+            "\"home_goals\":[%d,%d,null,%d,%d,%d,%d]}\n",
+            static_cast<int>(home.motors[0].target_position),
+            static_cast<int>(home.motors[1].target_position),
+            static_cast<int>(home.motors[3].target_position),
+            static_cast<int>(home.motors[4].target_position),
+            static_cast<int>(home.motors[5].target_position),
+            static_cast<int>(home.motors[6].target_position));
+        return;
+    }
+
     const bool feedback_requested =
         cJSON_IsObject(root) && cJSON_IsNumber(type) &&
         type->valuedouble == 105.0;
@@ -273,6 +751,7 @@ void CommandTask(void*) {
 } // namespace
 
 extern "C" void app_main(void) {
+    esp_log_level_set("*", ARM_CONSOLE_LOG_LEVEL);
     if (BoardInitAll(&board) != ESP_OK) {
         ESP_LOGE(TAG, "Board initialization failed");
         return;

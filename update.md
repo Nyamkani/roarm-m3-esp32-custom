@@ -156,3 +156,47 @@ Default EEPROM mode changes and PWM output remain disabled. Even with no writes,
 3. Review vendor firmware INIT, torque and operating-mode parameters against the custom PWM/PID architecture before changing EEPROM or enabling output.
 4. Validate servo direction, initial position, coupled Shoulder behavior, feedback freshness and safe-stop/command timeout.
 5. Test Pose command → IK → joint mapping → PID → servo output and feedback → FK on hardware before implementing SBC motion planning.
+
+
+## 2026-12-01 — Supervised PARK/FULL HOME and ERROR recovery, GUI-facing logging
+
+**Branch:** `feature/homing-fsm-gated`  
+**Source:** `main/motor_interface.{h,cpp}`, `main/main.cpp`; commands: [docs/CURRENT_FIRMWARE_COMMANDS.md](docs/CURRENT_FIRMWARE_COMMANDS.md).
+
+### Implementation
+- Bounded, shared entry feedback preflight for ARM, PARK, HOME: 500 ms retry while preserving 30 ms per-servo freshness check and existing strict in-motion fault checks.
+- PARK final-stage settling error raised ±10 -> ±15 raw counts. HOME settling and tracking safety checks unchanged.
+- Explicit `T231 cmd=1`: ERROR-only, request read-only INIT double scan; retained torque leads to BOOT_RECOVERY, not blind DISARMED/ARMED. Busy parameter FSM / UART flush failures block rescan.
+- Default runtime logging set to `ESP_LOG_ERROR` for JSON-console GUI compatibility; `MOTOR_PERF_LOG_ENABLE=0`, `MOTOR_POSITION_FB_LOG_ENABLE=0`. No changes to data acquisition or communication cycle rate. JSON request/response remains active.
+
+### Physical validation observed
+- User confirmed full HOME response: `state=ARMED`, `operation=HOME`, `operation_status=COMPLETED`, `home_phase=COMPLETED`, `home_phase_code=11`, `feedback_valid=true`.
+- ERROR recovery logs confirmed T231 accepted, INIT two-pass scan, seven ON torque results and BOOT_RECOVERY (without automatic torque release). Operator reported subsequent T215, ARM, PARK, FULL HOME sequence completion.
+- An earlier PARK stage 0 timeout showed ID12 raw error 12 while ±10 was required. New ±15 condition is source-applied; repeated hardware regression is outstanding.
+- `initialization_complete=false`, `calibration_valid=false`, `move_allowed=false`: normal user MOVE not yet implemented/authorized.
+
+### Known gaps / future GUI tests
+- T214 preview ID14 target=3071 does not match actual PARK target=3024. Do not use preview as actuator truth.
+- T217 admission-side PreviewPositionHome still uses immediate freshness validation before FSM PREPARE retries.
+- Repeat PARK/HOME stability, failure injection and ERROR recovery negative paths; GUI state/feedback polling and logging.
+- This documentation and new logging setup have not yet been independently ESP-IDF-built/flashed/retested after the changes.
+
+
+## v0.2.2 — Dual-Shoulder PARK and diagnostics (2026-12-02)
+
+- Commit: [c753954](https://github.com/Nyamkani/roarm-m3-esp32-custom/commit/c75395470862588ea44348542a7cc25a5d2fb46a).
+- PARK now drives ID12 and ID13 simultaneously, both Torque ON, toward 1023/3071 in the same POSITION SYNC_WRITE. Stage order: ID11+12+13 → ID15 → ID16 → ID17 → ID14. Unlike historical vendor PARK, ID13 is not released during PARK.
+- T233 read-only servo-register diagnostics, GUI integration and existing HOME/T232 regression checks were developed. HOME retained its passive-ID13 procedure.
+- Shared position settlement verifies successful final TX, distinct fresh feedback, ±10 counts, raw velocity ±50, ≤2-count span over 200ms. HOME/PARK ramp increment 5 counts.
+- At high Shoulder angle (ID12=3126, ID13=977; sum=4103, error +9), the earlier initial admission limit ±5 rejected PARK before any axis moved. This led to the v0.2.3 correction.
+
+## v0.2.3 — Bounded initial coupling correction and repeated real-arm checks (2026-12-02)
+
+- Commit: [667f7cd](https://github.com/Nyamkani/roarm-m3-esp32-custom/commit/667f7cd1c64f649bdef8a28c2a1fdba5a85adb39).
+- New `park_shoulder_path.h`: initial coupling tolerance independently set to **±12 counts**, plus direction/travel limits. The first packet holds both actual start positions, then common progress interpolation reaches ID12=1023 and ID13=3071 at max 5 counts per servo per goal update. Runtime ±64 coupling, ±160 tracking, 15s PARK watchdog and existing HOME/settling remain.
+- **Developer-reported software:** ESP-IDF 6.1 build and PARK path, stage/settlement, HOME/T232/T233/GUI regression tests PASS.
+- **Operator-reported physical:** approximately five low-angle PARK trials near ID12≈980 passed after dual drive; after the new path, five high-angle PARK trials near ID12≈3126/ID13≈978 passed; roughly ten additional HOME/PARK repetitions showed no ERROR. Normal operation was observed during an initial ~20-minute session and a session resumed ~one hour later. Counts may overlap; not a continuous-hour endurance test.
+- Shaking near fully extended poses or target arrival was reported. Mechanical vs servo-control contributions are unverified. No quantified thermal/current/load endurance evidence.
+- General T102/T1041 POSITION MOVE remains blocked. Existing parser, IK/FK, JointMapper, snapshots and SYNC_WRITE should be reused. Upper KCF is planned to own paths/trajectories/Follower; ESP32 owns target actuation and safety.
+
+**Historical note:** Older entries describe the implementation and safety gates at their respective times. The up-to-date operating contract is [docs/CURRENT_FIRMWARE_COMMANDS.md](docs/CURRENT_FIRMWARE_COMMANDS.md).

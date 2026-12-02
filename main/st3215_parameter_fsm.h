@@ -9,6 +9,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "st3215.h"
+#include "st3215_register_map.h"
 
 // Single owner: call Begin()/Poll() only from the MotorInterface UART task.
 // No servo writes are started automatically by this class.
@@ -25,6 +26,18 @@ public:
         TORQUE_ENABLE = 40, TORQUE_LIMIT = 48, EEPROM_LOCK = 55
     };
 
+    struct RawReadSnapshot {
+        uint32_t sequence = 0;
+        uint8_t id = 0, address = 0, size = 0;
+        uint16_t value = 0;
+        int64_t completed_us = 0;
+        esp_err_t error = ESP_OK;
+        bool valid = false;
+    };
+    // Owner-task only. READ without comparison, WRITE, unlock or retry.
+    esp_err_t BeginRawRead(uint8_t id, uint8_t address, size_t size);
+    // Copy by value; Begin/Set/Verify never clear the last completed raw result.
+    RawReadSnapshot GetRawReadSnapshot() const { return raw_snapshot_; }
     ST3215ParameterFSM() = default;
     void SetPort(uart_port_t uart) { uart_ = uart; }
 
@@ -51,12 +64,13 @@ private:
     enum class Step : uint8_t {
         READ_RETURN_LEVEL, READ_CURRENT, READ_TORQUE,
         WRITE_UNLOCK, READ_UNLOCK, WRITE_VALUE, READ_VALUE,
-        WRITE_LOCK, READ_LOCK, DONE
+        WRITE_LOCK, READ_LOCK, RAW_READ, DONE
     };
-    enum class IO : uint8_t { NOT_SENT, WAIT_REPLY, NO_REPLY_WAIT };
+    enum class IO : uint8_t { NOT_SENT, WAIT_REPLY, DRAIN_OPTIONAL_WRITE_ACK };
 
     esp_err_t SendStep();
     esp_err_t ReadReply(ST3215Response& response, bool& complete);
+    esp_err_t DrainOptionalWriteAck(bool& complete);
     void CompleteStep(const ST3215Response* response);
     void Fail(esp_err_t error);
     void Next(Step step);
@@ -64,6 +78,10 @@ private:
     static uint8_t ReadAddress(Step step, uint8_t target);
     static uint8_t ReadSize(Step step, uint8_t target_size);
 
+    bool raw_read_ = false;
+    uint32_t raw_sequence_ = 0;
+    RawReadSnapshot raw_snapshot_{};
+    void FinishRaw(esp_err_t error, uint16_t value = 0);
     uart_port_t uart_ = UART_NUM_MAX;
     Result result_ = Result::IDLE;
     esp_err_t error_ = ESP_OK;
@@ -85,6 +103,18 @@ private:
     size_t rx_size_ = 0;
     size_t expected_rx_size_ = 0;
     uint8_t expected_params_ = 0;
-    static constexpr int64_t RESPONSE_TIMEOUT_US = 3000;
+    static constexpr int64_t RESPONSE_TIMEOUT_US = 5000;
+    // ST3215 Return Level 0 omits WRITE ACK; guard against stray
+    // late bytes before the follow-up read. Level 1 validates WRITE ACK.
+    static constexpr int64_t WRITE_ACK_GUARD_US = 4000;
+    static constexpr int64_t WRITE_ACK_QUIET_US = 1500;
+    static constexpr int64_t WRITE_ACK_MAX_DRAIN_US = 12000;
+    int64_t ack_last_rx_us_ = 0;
+    size_t ack_discarded_bytes_ = 0;
+    uint8_t initial_read_retry_count_ = 0;
+    static constexpr uint8_t MAX_INITIAL_READ_RETRIES = 1;
     bool value_mismatch_ = false;
+    // Retry only the readback after a completed RAM WRITE; never replay WRITE.
+    uint8_t readback_retry_count_ = 0;
+    static constexpr uint8_t MAX_READBACK_RETRIES = 1;
 };

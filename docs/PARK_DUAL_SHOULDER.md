@@ -10,21 +10,41 @@ HOME's passive ID13 procedure and all diagnostic protocols remain unchanged.
 
 ## Entry and movement
 
-A common shoulder coordinate q=ID12 generates (q,4094-q); final (1023,3071).
-The existing 5-count ramp/10ms goal interval changes q only. Both IDs appear
-in the same SYNC_WRITE position packet. Other final goals are unchanged.
+v0.2.2 uses a common progress fraction, not instantaneous mirror correction.
+`park_shoulder_path.h` owns the fixed-memory path. `INITIAL_COUPLING_TOLERANCE=12`
+is a limited trial envelope: observed +9 counts plus 3 counts margin, not a
+mechanically validated tolerance. It is independent of the 5-count ramp and
+existing 64-count runtime fault envelope. Neither is relaxed by the other.
 
-Entry deliberately accepts only abs(ID12+ID13-4094)<=5, narrower than the
-existing 64-count running coupling envelope. ID12 stays at its captured
-position; ID13's symmetric correction cannot exceed one existing ramp step.
-Both present velocities must be <=50 raw magnitude and positions physically
-valid. The first packet is this capture without another ramp increment.
-Fresh feedback before that packet must still be within 5 counts of each
-shoulder seed goal; otherwise ERROR, with no new correction packet.
-This is a bounded diagnostic trial policy, NOT evidence of safe mechanical
-alignment. Larger offsets are rejected, not automatically aligned. For example,
-1001+3106=4107 is rejected (13 counts), even though within the old 64 envelope.
-Do not relax this gate or use a one-sided recovery command to force entry.
+Entry verifies both torques, physical encoder range, fresh feedback and velocity
+<=50 raw. Before the first SYNC_WRITE, latest cycle feedback is re-captured and
+the path is revalidated; BOTH goals equal their respective actual positions.
+The existing pre-seed drift guard (5 counts) remains. No coupling correction is
+applied in this first packet.
+
+For starts s12/s13 and targets 1023/3071, let d12=1023-s12, d13=3071-s13,
+N=ceil(max(abs(d12),abs(d13))/5). At step k, each goal is
+s + trunc(d*k/N), with k increasing together up to N. Integer arithmetic gives
+at most 5 counts change per servo per update and exact final targets. No
+independent accumulated shoulder ramps. Both IDs remain in one SYNC_WRITE.
+The sum offset decreases over the trajectory; integer rounding can introduce
+one count deviation from the ideal interpolated sum. Other joints, 10ms goal
+interval and final targets are unchanged.
+
+Reject same-direction travel. When initial offset is nonzero, require strictly
+opposed travel and min(abs(d12),abs(d13)) >= 2*abs(initial offset). This conservative
+trial guard avoids one-sided or near-target alignment: correction must be spread
+across a path longer than the offset. Exact target and zero-offset short symmetric
+moves remain allowed. Interpolation does NOT prove absence of mechanical force
+conflicts or balanced load sharing.
+
+Examples:
+- 3126/977 (+9): accepted; 3126/977 -> 3122/981 -> 3117/986 -> 3112/991 ->
+  3107/996 -> 3102/1001 ... -> 1023/3071 (421 ramp updates).
+- 980/3111 (-3): accepted, opposed motion, 9 ramp updates.
+- 1022/3075 (+3): rejected, insufficient travel to distribute correction.
+- 1020/3068 (-6): rejected, both goals would increase.
+- offset magnitude >12: rejected; no automatic alignment or recovery.
 
 During motion every servo (including ID13) has the existing 160-count tracking
 limit; shoulder sum error >64 aborts through existing ERROR. Physical position
@@ -53,7 +73,7 @@ These are software checks, not physical torque or load validation.
    load/current, voltage/status. Confirm both ON after normal ARMING. No forced
    torque writes or automatic corrective goals are part of this implementation.
 3. Read T221 immediately before PARK. Confirm both velocities stable, physical
-   clearances and sum error <=5. A larger error requires investigation.
+   clearances and sum error <=12 and admissible opposed travel. A larger error requires investigation.
 4. Supervise stage 0: `PARK shoulder dual` logs show both positions, sum error and
    stage every 250ms. Check opposite encoder directions and absence of fighting,
    abnormal current, oscillation or heating. Abort using existing supervised
@@ -65,3 +85,14 @@ Residual risks: load sharing/internal PID interaction, backlash, initialization
 capture drift, real UART timing, 15s timeout margin and mechanical clearance
 require hardware validation. Register torque verification is not continuous
 hardware torque monitoring. No upload or physical test has been performed.
+
+## v0.2.2 host verification
+
+`main/test_park_shoulder_path.cpp` covers initial offsets -12..12, the reported
+3126/977 and 980/3111 starts, excessive offset, same-direction travel, near-goal
+and one-sided rejection, physical range, monotonic progress, <=5 increments and
+exact endpoint. `park_dual_check.py` also executes the actual first-cycle capture
+block. Existing stage settlement tests still require 200ms and final TX evidence.
+Hardware force interaction, extreme-pose clearance, current, oscillation and
+15s timeout margin remain NOT TESTED. Five successful trials of the preceding
+version are user observations, not validation of this new interpolation policy.

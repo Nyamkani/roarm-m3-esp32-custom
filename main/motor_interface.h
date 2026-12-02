@@ -1,6 +1,7 @@
 #pragma once
 
 #include "position_settlement.h"
+#include "park_shoulder_path.h"
 
 #include <cstddef>
 #include <atomic>
@@ -472,6 +473,7 @@ private:
     bool park_goal_busy_ = false;
     uint8_t park_torque_verified_ = 0;
     bool park_seed_pending_ = false;
+    park_shoulder::Path park_shoulder_path_;
     int64_t park_last_goal_us_ = 0;
     static constexpr int64_t PARK_GOAL_PERIOD_US = 10000;
     static constexpr int32_t PARK_MAX_TRACKING_ERROR = 160;

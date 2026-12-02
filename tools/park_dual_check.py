@@ -11,6 +11,7 @@ assert 'PollParkShoulder' not in body and 'SetTorqueEnable' not in body and 'Set
 constants='\n'.join(re.search(r'static constexpr [^;]*\b'+n+r'\b[^;]*;',h).group() for n in ('PARK_TIMEOUT_US','HOME_PARK_STEP_COUNTS','PARK_SHOULDER_COUPLING_TOLERANCE'))
 code=r'''
 #include "position_settlement.h"
+#include "park_shoulder_path.h"
 #include <cassert>
 #include <cstdint>
 #include <cstddef>
@@ -37,6 +38,8 @@ enum class MotorCommState{IDLE,OTHER};
 namespace tracking {enum class Reason{TIMEOUT,NONE};}
 struct MotorFeedbackFrame {struct Motor {int position=2047,velocity=0,target_position=0;} motors[7];};
 struct MotorInterface {
+ park_shoulder::Path park_shoulder_path_;
+ static constexpr int PARK_GOALS[7]={2047,1023,3071,3024,2047,2047,2047};
  CONSTANTS
  static constexpr size_t MOTOR_COUNT=7;
  enum class ParkPhase{PREPARE,MOVE};
@@ -47,6 +50,7 @@ struct MotorInterface {
  bool park_stop_pending_=false,output_inhibit_=true,park_busy_=false,park_goal_busy_=false;
  bool park_command_initialized_=false,park_seed_pending_=false,position_settled_=false,error=false;
  int park_torque_verified_=0,park_stable_count_=0,park_stage_=0;
+ int64_t park_last_goal_us_=0,now_us=1000;
  int64_t park_start_us_=0,park_preflight_deadline_us_=0,last_comm_cycle_us_=0;
  ParkPhase park_phase_=ParkPhase::PREPARE;
  MotorCommState comm_state_=MotorCommState::IDLE;
@@ -63,16 +67,23 @@ struct MotorInterface {
  bool ValidateFeedback(const MotorFeedbackFrame&,int64_t){return true;}
  void ChangeState(MotorInterfaceState v){state_=v;}
  void Coupling(int shoulder_sum) { if (std::abs(shoulder_sum - 4094) > PARK_SHOULDER_COUPLING_TOLERANCE) COUPLING }
+ void Seed() SEED
  void StateParking() BODY
 };
 int main(){
- for(int error : {-6,-5,0,5,6}) {
-  MotorInterface m;m.input.motors[1].position=1001;m.input.motors[2].position=3093+error;
+ for(int error : {-13,-12,-5,0,5,9,12,13}) {
+  MotorInterface m;m.input.motors[1].position=2000;m.input.motors[2].position=2094+error;
   m.StateParking();m.StateParking();m.StateParking();
   assert((m.parameter_fsm_.reads==std::vector<int>{12,13}));
-  assert(m.error==(std::abs(error)>5));
-  if(!m.error){assert(m.park_phase_==MotorInterface::ParkPhase::MOVE);assert(m.park_command_.motors[1].target_position==1001);assert(m.park_command_.motors[2].target_position==3093);}
+  assert(m.error==(std::abs(error)>12));
+  if(!m.error){assert(m.park_phase_==MotorInterface::ParkPhase::MOVE);assert(m.park_command_.motors[1].target_position==2000);assert(m.park_command_.motors[2].target_position==2094+error);}
  }
+ MotorInterface actual;actual.input.motors[1].position=3126;actual.input.motors[2].position=977;
+ for(int i=0;i<3;++i) { actual.StateParking(); }
+ assert(!actual.error);
+ actual.cycle_feedback_.motors[1].position=3125;actual.cycle_feedback_.motors[2].position=978;
+ actual.Seed();assert(!actual.error&&!actual.park_seed_pending_);
+ assert(actual.park_command_.motors[1].target_position==3125 && actual.park_command_.motors[2].target_position==978);
  MotorInterface bad;bad.Coupling(4094+65);assert(bad.error);
  MotorInterface edge;edge.Coupling(4094+64);assert(!edge.error);
  MotorInterface fail;fail.parameter_fsm_.result=ST3215ParameterFSM::Result::FAILED;fail.StateParking();assert(fail.error&&!fail.park_command_initialized_);
@@ -83,7 +94,7 @@ int main(){
  assert(done.state_==MotorInterfaceState::DISARMING && done.parameter_fsm_.reads.empty());
 }
 '''
-for key,val in [('CONSTANTS',constants),('BODY',body),('COUPLING',block(s[s.index('void MotorInterface::CommProcess()'):],'if (std::abs(shoulder_sum - 4094) > PARK_SHOULDER_COUPLING_TOLERANCE)'))]:code=re.sub(r'\b'+key+r'\b',lambda _:val,code)
+for key,val in [('CONSTANTS',constants),('BODY',body),('SEED',block(s,'if (park_seed_pending_)')), ('COUPLING',block(s[s.index('void MotorInterface::CommProcess()'):],'if (std::abs(shoulder_sum - 4094) > PARK_SHOULDER_COUPLING_TOLERANCE)'))]:code=re.sub(r'\b'+key+r'\b',lambda _:val,code)
 with tempfile.TemporaryDirectory() as d:
  p=__import__('pathlib').Path(d);(p/'test.cpp').write_text(code)
  subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Werror','-I',str(ROOT/'main'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)

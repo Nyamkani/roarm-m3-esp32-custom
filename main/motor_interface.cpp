@@ -1539,13 +1539,11 @@ void MotorInterface::StateParking()
                 EnterError();
                 return;
             }
-            const int32_t shoulder_sum =
-                static_cast<int32_t>(preflight.motors[1].position) +
-                static_cast<int32_t>(preflight.motors[2].position);
-            if (std::abs(shoulder_sum - 4094) >
-                HOME_PARK_STEP_COUNTS)
+            if (!park_shoulder_path_.Begin(preflight.motors[1].position,
+                    preflight.motors[2].position, PARK_GOALS[1], PARK_GOALS[2],
+                    HOME_PARK_STEP_COUNTS))
             {
-                ESP_LOGE(TAG, "Park aborted: initial shoulder correction exceeds one ramp step");
+                ESP_LOGE(TAG, "Park aborted: initial shoulder path unsafe (offset/direction/travel)");
                 EnterError();
                 return;
             }
@@ -1558,12 +1556,6 @@ void MotorInterface::StateParking()
             for (size_t i = 0; i < MOTOR_COUNT; ++i)
                 park_command_.motors[i].target_position =
                     preflight.motors[i].position;
-            // Keep ID12 captured; ID13 correction is bounded to one 5-count step.
-            park_command_.motors[2].target_position =
-                4094 - park_command_.motors[1].target_position;
-            if (park_command_.motors[2].target_position < 0 ||
-                park_command_.motors[2].target_position > 4095)
-            { EnterError(); return; }
             park_seed_pending_ = true;
             park_command_initialized_ = true;
         }
@@ -2519,7 +2511,19 @@ void MotorInterface::CommProcess()
         }
         if (park_seed_pending_)
         {
-            // First packet contains the bounded capture, never capture + ramp.
+            // Re-capture latest complete cycle: first packet holds BOTH actual
+            // positions. Revalidate the path rather than snap to symmetry.
+            if (!park_shoulder_path_.Begin(cycle_feedback_.motors[1].position,
+                    cycle_feedback_.motors[2].position, PARK_GOALS[1], PARK_GOALS[2],
+                    HOME_PARK_STEP_COUNTS))
+            { EnterError(); return; }
+            for (size_t i : {size_t{1}, size_t{2}})
+            {
+                if (std::abs(static_cast<int32_t>(cycle_feedback_.motors[i].velocity)) >
+                    position_settlement::SETTLE_VELOCITY_LIMIT)
+                { EnterError(); return; }
+                park_command_.motors[i].target_position = cycle_feedback_.motors[i].position;
+            }
             park_seed_pending_ = false;
             park_last_goal_us_ = now_us;
         }
@@ -2528,7 +2532,7 @@ void MotorInterface::CommProcess()
             park_last_goal_us_ = now_us;
             for (size_t i = 0; i < MOTOR_COUNT; ++i)
             {
-                if (i == 2 || PARK_GOALS[i] < 0 || !IsParkStageServo(i)) continue; // ID13 derived below
+                if (i == 1 || i == 2 || PARK_GOALS[i] < 0 || !IsParkStageServo(i)) continue; // common shoulder path below
                 const int32_t last = park_command_.motors[i].target_position;
                 const int32_t step = std::clamp(
                     static_cast<int32_t>(PARK_GOALS[i]) - last,
@@ -2536,9 +2540,13 @@ void MotorInterface::CommProcess()
                 park_command_.motors[i].target_position =
                     static_cast<int16_t>(last + step);
             }
+            if (park_stage_ == 0)
+            {
+                park_shoulder_path_.Advance();
+                park_command_.motors[1].target_position = park_shoulder_path_.A();
+                park_command_.motors[2].target_position = park_shoulder_path_.B();
+            }
         }
-        park_command_.motors[2].target_position =
-            4094 - park_command_.motors[1].target_position;
         cycle_command_ = park_command_;
     }
     else

@@ -40,6 +40,7 @@ def main() -> None:
         constants.append(match.group())
     harness = r'''
 #include "position_settlement.h"
+#include "park_shoulder_path.h"
 #include "home_safety_config.h"
 #include <algorithm>
 #include <cassert>
@@ -50,6 +51,7 @@ int64_t clock_us=10000;
 int64_t esp_timer_get_time() { return clock_us; }
 struct MotorInterface {
     static constexpr size_t MOTOR_COUNT = 7;
+    park_shoulder::Path park_shoulder_path_;
     CONSTANTS
     struct Motor { int target_position = 0, position = 0, velocity = 0; int64_t timestamp_us=0; bool valid=true; };
     struct MotorCommandFrame { Motor motors[7]; } park_command_, cycle_feedback_, cycle_command_;
@@ -61,7 +63,7 @@ struct MotorInterface {
     uint8_t park_stage_ = 0, park_stable_count_ = 0;
     int64_t park_last_goal_us_ = 0, now_us = 10000;
     bool IsParkStageServo(size_t index) const SELECTOR
-    void Move() { MOVE park_command_.motors[2].target_position=4094-park_command_.motors[1].target_position; }
+    void Move() MOVE
     void Complete() COMPLETION
     enum class HomePhase { MOVE_BASE, MOVE_SHOULDER, MOVE_REST };
     HomePhase home_phase_=HomePhase::MOVE_REST;
@@ -87,10 +89,13 @@ int main() {
             m.cycle_feedback_.motors[i].velocity = 0;
             assert(m.IsParkStageServo(i) == bool(expected[stage] & (1u << i)));
         }
+        assert(m.park_shoulder_path_.Begin(0,4094,1023,3071,5));
+        m.park_command_.motors[2].target_position=4094;
         m.Move();
         for (size_t i = 0; i < 7; ++i) {
             assert(m.park_command_.motors[i].target_position ==
-                   (i == 2 ? 4094 - m.park_command_.motors[1].target_position :
+                   (i == 1 ? (stage==0 ? m.park_shoulder_path_.A() : 0) :
+                    i == 2 ? (stage==0 ? m.park_shoulder_path_.B() : 4094) :
                    ((expected[stage] & (1u << i)) ? m.HOME_PARK_STEP_COUNTS : 0)));
         }
         m.position_settlement_.Reset();

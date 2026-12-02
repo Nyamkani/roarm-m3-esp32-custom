@@ -1,4 +1,4 @@
-# RoArm-M3 — 현행 JSON 명령 참조 (2026-12-01)
+# RoArm-M3 — 현행 JSON 명령 참조 (v0.2.3 / 2026-12-02)
 
 > Source of truth: `main/main.cpp`, `main/arm_command_interface.cpp`, `main/motor_interface.h/.cpp` on `feature/homing-fsm-gated`. This is a supervised hardware-test build, **not** a safety-certified production motion controller.
 >
@@ -13,7 +13,7 @@
 | 1041 | `{"T":1041,"x":0,"y":0,"z":0,"t":0,"r":0,"g":0}` | Cartesian target (mm/rad) | Rejected in current POSITION build |
 | 105 | `{"T":105}` | FK pose feedback | Requires valid mapping/feedback; minimal custom JSON |
 | 210 | `{"T":210,"cmd":1}` | ARM / torque ON with current-position hold | `DISARMED` only; `T211 state=ARMED` confirms completion |
-| 210 | `{"T":210,"cmd":0}` | Vendor-style PARK then torque OFF | `ARMED` with vendor park gate enabled; completion `DISARMED / PARK / COMPLETED` |
+| 210 | `{"T":210,"cmd":0}` | Dual-Shoulder PARK then torque OFF | `ARMED` with vendor park gate enabled; completion `DISARMED / PARK / COMPLETED` |
 | 211 | `{"T":211}` | Motor/operation/safety status | Read-only |
 | 212 | `{"T":212}` | Hold-position preview | `DISARMED`, read-only |
 | 213 | `{"T":213}` | ARM stationary-pose preview | `DISARMED`, read-only |
@@ -39,7 +39,7 @@
 | 232 | `{"T":232}` or `{"T":232,"seq":123}` | Stored position-tracking sample; optional `record_type:"detailed"/"long_term"`, `run` | Completed/fault run metadata and bounded single-sample read-only memory lookup; no ST3215 access. [Fields and capture lifecycle](POSITION_TRACKING_DIAGNOSTICS.md) |
 | 233 | `{"T":233,"id":14}` to submit; `{"T":233}` for snapshot | ST3215 raw register diagnostics | DISARMED + verified torque OFF, ARMED, or ERROR; HOME/PARK BUSY; asynchronous READ via ServoTask; [schema and limits](ST3215_REGISTER_DIAGNOSTICS.md) |
 
-`T=102/1041` input handling remains blocked by `move_allowed=false`. `T=218` initialization and physical calibration authorization are not implemented.
+`T=102/1041` is explicitly rejected in the POSITION command path; initialization/calibration and move_allowed are also false. `T=218` initialization and physical calibration authorization are not implemented.
 
 ## 2. Supervised operation flows
 
@@ -63,15 +63,18 @@ The operator reported a successful final response with `state=ARMED`, `operation
 
 A rescan never issues new goal, torque ON/OFF, or EEPROM writes. A busy parameter transaction or UART flush failure blocks recovery and may require an MCU reboot with arm support.
 
-## 3. Motor constants and checked behavior
+## 3. Current motor constants and checked behavior
 
-- IDs 11..17: Base, Shoulder drive, Shoulder follower (ID13), Elbow, Wrist, Roll, Gripper.
-- Vendor-style PARK goal raw counts: `[2047, 1023, null, 3024, 2047, 2047, 2047]`. ID13 is released/reattached in a controlled sequence, not given a direct PARK target.
-- Physical HOME reference: `[2043, 1703, 2386, 2927, 1549, 2048, 2046]`; HOME command for ID13 is passive. These are supervised physical test pose references, **not** verified persistent calibration.
-- PARK stage settling condition: ±15 raw counts and reported absolute speed ≤50; 10 stable communication cycles required. Tracking deviation limit ±160 remains independent.
-- Shoulder coupling guard: ID12 + ID13 near 4094 within configured tolerance 64 (checks depend on phase).
-- Entry preflight ARM/PARK/HOME: bounded 500 ms freshness retries; per-servo age limit remains 30 ms. **T217 admission path still calls a separate immediate HOME preview** before the FSM's bounded check.
-- **Known defect:** `T214` preview currently displays ID14=3071, while the actual `PARK_GOALS` value is 3024. Until fixed, the GUI must not use the preview as an authoritative physical park target.
+- IDs 11..17: Base, Shoulder drive ID12, coupled Shoulder ID13, Elbow ID14, Wrist, Roll, Gripper.
+- **Physical PARK final goals:** `[2047,1023,3071,3024,2047,2047,2047]`. Both Shoulder servos drive with Torque ON, in one SYNC_WRITE. **PARK no longer releases ID13 Torque.**
+- **PARK stages:** ID11+ID12+ID13 → ID15 → ID16 → ID17 → ID14.
+- **PARK entry:** fresh feedback, confirmed Shoulder Torque ON; `abs(ID12+ID13-4094) ≤ 12`, plus opposed travel and minimum travel requirements when initial offset is nonzero.
+- **PARK goal path:** first packet holds each servo's latest actual position; shared progress to ID12/13 goals 1023/3071, ≤5 counts change per servo per eligible 10ms goal-update interval. Other joints use the 5-count ramp.
+- **Runtime safety:** independent ±64 Shoulder coupling tolerance, ±160 servo tracking limit, physical range/freshness checks and 15s overall PARK watchdog.
+- **Stage completion:** successful final UART TX; distinct fresh feedback, final position error ±10 raw counts, velocity ±50, span ≤2 counts over 200ms. Previous ±15/10-cycle policy is historical.
+- **HOME:** original passive-ID13 Shoulder alignment preserved; supervised reference `[2043,1703,2386,2927,1549,2048,2046]` is not persistent mechanical calibration.
+- **T214 mismatch:** preview `[2047,1023,null,3071,2047,2047,2047]` is a **legacy vendor representation**, not current PARK. ID13 and ID14 differ (physical 3071 and 3024).
+- **MOVE:** T102/T1041 parse/IK/Joints path exists but explicit POSITION rejection and unset initialization/calibration gates keep general MOVE disabled. KCF path/trajectory/Follower integration remains future work.
 
 ## 4. GUI logging / telemetry contract
 
@@ -87,10 +90,12 @@ The GUI should poll at an explicitly controlled rate, correlate requests/respons
 
 **Compile/debug controls**: `MOTOR_PERF_LOG_ENABLE`, `MOTOR_POSITION_FB_LOG_ENABLE` in `motor_interface.h`; `ARM_CONSOLE_LOG_LEVEL` in `main.cpp` (default `ESP_LOG_ERROR`). Raising runtime level exposes more logs, subject to ESP-IDF's compile-time max log level.
 
-## 5. Validation status and deferred work
+## 5. Validation status (2026-12-02)
 
-**Observed single-run PASS**: ARM, vendor PARK, FULL HOME completion, ERROR → INIT double scan → BOOT_RECOVERY; operator-confirmed T215 subsequent recovery. Source change ±15 PARK settling has not been independently regression-tested enough to establish repeatability.
+**Developer-reported software checks:** ESP-IDF 6.1 build and PARK path/sequence/settlement, HOME, T232/T233 and GUI regressions PASS for the corresponding changes.
 
-**Deferred to Ubuntu 24.04 GUI**: multi-run park/home cycle tests, negative recovery cases, status/latency logging, stage timeout analysis, fault-injection policy, and future MOVE/calibration workflows. General MOVE authorization, persisted calibration, physical E-stop, and communication-loss safety are NOT established.
+**Operator-reported bench tests:** approximately 5 low-Shoulder PARK runs (~ID12=980), five high-angle PARK runs near ID12=3126/ID13=978 (sum around 4100±5), and about ten additional HOME/PARK repeats without ERROR or TIMEOUT. An initial ~20-minute test and resumed test after approximately an hour were both normal. Test groups may overlap; this is not a continuous-hour endurance test.
 
-See `docs/JSON_COMMUNICATION_PROTOCOL.md`, `docs/HOMING_FSM_DESIGN.md`, `docs/INITIALIZATION_INTERLOCK.md`. Historical README sections may describe older software states; this document is for the current bench branch.
+**Remaining observations and gaps:** shaking at full extension / target arrival (unresolved cause), unquantified current/temperature/load sharing, no certified mechanical tolerance. General MOVE, persistent calibration, physical emergency stop, robust communication-loss handling and KCF integration are not complete. ERROR does not imply Torque OFF.
+
+The detailed historical protocol is [JSON_COMMUNICATION_PROTOCOL.md](JSON_COMMUNICATION_PROTOCOL.md); PARK design and physical report are [PARK_DUAL_SHOULDER.md](PARK_DUAL_SHOULDER.md). Historical README/update entries retain original stage context.

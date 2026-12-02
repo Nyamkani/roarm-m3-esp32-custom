@@ -1,5 +1,7 @@
 ## ST3215 Return Level correction (after ACK drain experiment)
 
+> **Documentation scope — v0.2.3 (2026-12-02):** Evolving HOME design and test record. Current supervised FULL HOME has been physically exercised, but calibration and general MOVE remain disabled. References to old vendor-style ID13-released PARK are historical. For currently applicable commands and limits, use [CURRENT_FIRMWARE_COMMANDS.md](CURRENT_FIRMWARE_COMMANDS.md) and [documentation index](README.md). Historical sections below are retained for traceability.
+
 ST3215/STS3215 register 8 uses **0/1**, not **1/2**:
 0 = replies only to READ/PING; 1 = replies to all commands,
 including WRITE. This is supported by available ST3215 register

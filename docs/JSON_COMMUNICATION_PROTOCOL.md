@@ -1,5 +1,7 @@
 # RoArm-M3 Custom Firmware — JSON Communication Protocol
 
+> **Documentation scope — v0.2.3 (2026-12-02):** Historical protocol from an earlier feature branch. Current PARK uses both ID12 and ID13; T233 is available in guarded DISARMED/ARMED/ERROR states; T217 FULL HOME has supervised physical tests; ordinary T102/T1041 MOVE remains blocked. Older current-state assertions below apply to their original revision. For currently applicable commands and limits, use [CURRENT_FIRMWARE_COMMANDS.md](CURRENT_FIRMWARE_COMMANDS.md) and [documentation index](README.md). Historical sections below are retained for traceability.
+
 > **Current branch supplement (2026-12-01):** [CURRENT_FIRMWARE_COMMANDS.md](CURRENT_FIRMWARE_COMMANDS.md) documents the complete current T=0/102/1041/105/210–231 command set, current test gates, T231 ERROR rescan, runtime logging policy and GUI query strategy. The dated tables and examples below are historical and may not reflect the latest supervised-bench build. In particular, T217 FULL HOME has been user-tested in an explicitly enabled build; it is not universally disabled, and T214 preview currently disagrees with actual ID14 PARK target.
 
 

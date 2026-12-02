@@ -1,6 +1,6 @@
 # RoArm-M3 — 현행 JSON 명령 참조 (v0.2.3 / 2026-12-02)
 
-> Source of truth: `main/main.cpp`, `main/arm_command_interface.cpp`, `main/motor_interface.h/.cpp` on `feature/homing-fsm-gated`. This is a supervised hardware-test build, **not** a safety-certified production motion controller.
+> Source of truth: `main/main.cpp`, `main/arm_command_interface.cpp`, `main/motor_interface.h/.cpp` on `feature/position-move` (based on v0.2.3). This is a supervised hardware-test build, **not** a safety-certified production motion controller.
 >
 > UART0 console: newline-delimited JSON, currently 115200 baud depending on configuration. UART1 1 Mbps is dedicated to ST3215. JSON acknowledgment **accepted != completed**; always poll `T211` and related status. Opening a host serial port can reset the ESP32.
 
@@ -9,7 +9,7 @@
 | T | Example | Function | Conditions / caveats |
 |---|---|---|---|
 | 0 | `{"T":0}` | Async no-park OFF request | Not a hardware E-stop; physical torque release is state-dependent |
-| 102 | `{"T":102,"base":0,"shoulder":0,"elbow":0,"wrist":0,"roll":0,"hand":0}` | Joint target (rad) | Rejected in current POSITION build; ordinary MOVE disabled |
+| 102 | `{"T":102,"base":0,"shoulder":0,"elbow":1.7,"wrist":0,"roll":0,"hand":3.14}` | Joint target (rad) | Dedicated bounded software path; physical output gate OFF by default; initialization/calibration still required |
 | 1041 | `{"T":1041,"x":0,"y":0,"z":0,"t":0,"r":0,"g":0}` | Cartesian target (mm/rad) | Rejected in current POSITION build |
 | 105 | `{"T":105}` | FK pose feedback | Requires valid mapping/feedback; minimal custom JSON |
 | 210 | `{"T":210,"cmd":1}` | ARM / torque ON with current-position hold | `DISARMED` only; `T211 state=ARMED` confirms completion |
@@ -38,8 +38,10 @@
 | 231 | `{"T":231,"cmd":1}` | Explicit ERROR diagnostic recovery | `ERROR` only; triggers read-only INIT rescan, **does not change torque** |
 | 232 | `{"T":232}` or `{"T":232,"seq":123}` | Stored position-tracking sample; optional `record_type:"detailed"/"long_term"`, `run` | Completed/fault run metadata and bounded single-sample read-only memory lookup; no ST3215 access. [Fields and capture lifecycle](POSITION_TRACKING_DIAGNOSTICS.md) |
 | 233 | `{"T":233,"id":14}` to submit; `{"T":233}` for snapshot | ST3215 raw register diagnostics | DISARMED + verified torque OFF, ARMED, or ERROR; HOME/PARK BUSY; asynchronous READ via ServoTask; [schema and limits](ST3215_REGISTER_DIAGNOSTICS.md) |
+| 234 | `{"T":234}` or `{"T":234,"counts_per_second":100}` | MOVE speed/query and separate MOVE status | Compatibility alias; volatile 10–300 counts/s, default 300; setting requires DISARMED and no pending control/diagnostics; no servo register write |
+| 240 | `{"T":240}` or `{"T":240,"max_speed":300}` | General MOVE speed and request/execution diagnostics | RAM-only 10–300 counts/s, default 300; DISARMED-only setting; no servo register write |
 
-`T=102/1041` is explicitly rejected in the POSITION command path; initialization/calibration and move_allowed are also false. `T=218` initialization and physical calibration authorization are not implemented.
+`T102` has a separately gated software path; default output gate OFF and unset initialization/calibration keep physical MOVE unavailable. `T1041` remains rejected. `T=218` initialization and physical calibration authorization are not implemented.
 
 ## 2. Supervised operation flows
 
@@ -74,7 +76,7 @@ A rescan never issues new goal, torque ON/OFF, or EEPROM writes. A busy paramete
 - **Stage completion:** successful final UART TX; distinct fresh feedback, final position error ±10 raw counts, velocity ±50, span ≤2 counts over 200ms. Previous ±15/10-cycle policy is historical.
 - **HOME:** original passive-ID13 Shoulder alignment preserved; supervised reference `[2043,1703,2386,2927,1549,2048,2046]` is not persistent mechanical calibration.
 - **T214 mismatch:** preview `[2047,1023,null,3071,2047,2047,2047]` is a **legacy vendor representation**, not current PARK. ID13 and ID14 differ (physical 3071 and 3024).
-- **MOVE:** T102/T1041 parse/IK/Joints path exists but explicit POSITION rejection and unset initialization/calibration gates keep general MOVE disabled. KCF path/trajectory/Follower integration remains future work.
+- **MOVE:** T102 bounded POSITION path is implemented with its output gate OFF; initialization/calibration remain false. T1041 stays disabled. See [POSITION_MOVE_DEVELOPMENT.md](POSITION_MOVE_DEVELOPMENT.md). KCF/GUI integration is not included.
 
 ## 4. GUI logging / telemetry contract
 

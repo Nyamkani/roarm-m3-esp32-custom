@@ -244,12 +244,28 @@ if (t == 210.0)
 
 
 #if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION
-        // Servo ON/OFF validation phase does not accept motion targets.
-        if (t == 102.0 || t == 1041.0)
-        {
-            result = CommandResult::MOTOR_UNAVAILABLE;
+        if (t == 102.0) {
+            // Strict joint-space request: never accept hidden speed/register fields.
+            unsigned fields=0;
+            bool schema=true;
+            for (const cJSON* field=root->child; field; field=field->next) {
+                ++fields;
+                if (!field->string || (std::strcmp(field->string,"T") &&
+                    std::strcmp(field->string,"base") && std::strcmp(field->string,"shoulder") &&
+                    std::strcmp(field->string,"elbow") && std::strcmp(field->string,"wrist") &&
+                    std::strcmp(field->string,"roll") && std::strcmp(field->string,"hand"))) schema=false;
+            }
+            JointAngles candidate{};
+            if (!schema || fields!=7 || !ReadFloat(root,"base",candidate.base) ||
+                !ReadFloat(root,"shoulder",candidate.shoulder) || !ReadFloat(root,"elbow",candidate.elbow) ||
+                !ReadFloat(root,"wrist",candidate.wrist) || !ReadFloat(root,"roll",candidate.roll) ||
+                !ReadFloat(root,"hand",candidate.gripper) || !ValidJointTarget(candidate)) {
+                result=CommandResult::INVALID_TARGET; break;
+            }
+            result=motor_.RequestPositionMove(candidate) ? CommandResult::ACCEPTED : CommandResult::MOTOR_UNAVAILABLE;
             break;
         }
+        if (t == 1041.0) { result=CommandResult::MOTOR_UNAVAILABLE; break; }
 #endif
         if (t != 102.0 && t != 1041.0) {
             result = CommandResult::UNSUPPORTED_COMMAND;

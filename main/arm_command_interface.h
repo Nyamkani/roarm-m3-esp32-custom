@@ -25,16 +25,17 @@ public:
     };
 
     // First-stage commands:
-    //   T=102  joint-space target in radians
+    //   T=102  joint-space target in radians (POSITION: dedicated gated mailbox)
     //   T=1041 Cartesian target (x/y/z mm, t/r/g rad)
-    //   T=0    emergency stop request
+    //   T=0    existing no-park OFF request (not a hardware E-stop)
     //
     // This only accepts/validates a target; it does not directly access UART
     // or implicitly enable servo torque.
     CommandResult HandleJsonCommand(const char* json);
 
     // Called periodically by the application's single owning task.
-    // Re-publishes the accepted target to satisfy MotorInterface's
+    // POSITION MOVE is one-shot; it does not require repeated T102 refresh.
+    // Legacy PWM path re-publishes the accepted target to satisfy MotorInterface's
     // 100 ms command freshness requirement.
     //
     // A separate communications-loss / command-expiration safety policy

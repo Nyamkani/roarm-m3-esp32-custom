@@ -129,6 +129,33 @@ void HandleJsonLine(const char* json) {
 
     const cJSON* type = cJSON_GetObjectItemCaseSensitive(root, "T");
 
+    // T240 (T234 compatibility alias): volatile ESP32 MOVE speed configuration/query. No servo register IO.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) && (type->valuedouble == 240.0 || type->valuedouble == 234.0)) {
+        const int command=static_cast<int>(type->valuedouble);
+        const char* key=command==240 ? "max_speed" : "counts_per_second";
+        const cJSON* speed=cJSON_GetObjectItemCaseSensitive(root,key);
+        unsigned fields=0; bool valid=true;
+        for(const cJSON* field=root->child;field;field=field->next) {
+            ++fields;
+            if(!field->string || (std::strcmp(field->string,"T") &&
+                std::strcmp(field->string,key))) valid=false;
+        }
+        valid=valid && fields==(speed?2u:1u) && (!speed || (cJSON_IsNumber(speed) &&
+            std::isfinite(speed->valuedouble) && std::floor(speed->valuedouble)==speed->valuedouble &&
+            speed->valuedouble>=position_move::SPEED_MIN && speed->valuedouble<=position_move::SPEED_MAX));
+        const bool set=speed!=nullptr;
+        const int value=valid && set ? static_cast<int>(speed->valuedouble):0;
+        cJSON_Delete(root);
+        const bool ok=valid && (!set || motor_interface.SetPositionMoveSpeed(value));
+        std::printf("{\"T\":%d,\"ok\":%s,\"status\":\"%s\",\"%s\":%d,"
+            "\"min\":%d,\"max\":%d,\"output_enabled\":%s,\"move_status\":\"%s\",\"request_status\":\"%s\",\"reason\":\"%s\"}\n",
+            command,ok?"true":"false",!valid?"INVALID_REQUEST":!ok?"NOT_ALLOWED":set?"CONFIGURED":"QUERY",
+            key,motor_interface.GetPositionMoveSpeed(),position_move::SPEED_MIN,position_move::SPEED_MAX,
+            MOTOR_POSITION_MOVE_OUTPUT_ENABLE?"true":"false",position_move::Name(motor_interface.GetPositionMoveStatus()),
+            position_move::Name(motor_interface.GetPositionMoveRequestStatus()),motor_interface.GetPositionMoveReason());
+        return;
+    }
+
     // T233: submit a read-only mailbox request, or retrieve its memory snapshot.
     if (cJSON_IsObject(root) && cJSON_IsNumber(type) && type->valuedouble == 233.0) {
         const cJSON* id = cJSON_GetObjectItemCaseSensitive(root, "id");

@@ -62,6 +62,8 @@ struct MotorInterface {
     SharedSnapshot<servo_diagnostics::Snapshot> register_diagnostic_snapshot_{};
     servo_diagnostics::Reader register_diagnostic_reader_{};
     ST3215ParameterFSM parameter_fsm_{};
+    bool move_busy=false;
+    bool IsPositionMoveBusy() const { return move_busy; }
     MotorInterface() { parameter_fsm_.SetPort(UART_NUM_1); }
     MotorInterfaceState GetState() const {return state_;}
     bool IsTorqueOffVerified() const {return torque_off_verified_;}
@@ -89,6 +91,10 @@ void HandleJsonLine(const char* line) {
 void test_motor_adapter() {
     using namespace servo_diagnostics;
     uint32_t seq=0;
+    MotorInterface moving; moving.state_=MotorInterfaceState::ARMED; moving.move_busy=true;
+    const auto packets_before_move=packets.size();
+    assert(moving.RequestRegisterDiagnostics(14,seq)==Status::BUSY);
+    assert(!moving.register_diagnostic_busy_ && packets.size()==packets_before_move);
     for(auto state:{MotorInterfaceState::ARMING,MotorInterfaceState::DISARMING,MotorInterfaceState::FAULT_HOLD,
         MotorInterfaceState::INIT,MotorInterfaceState::BOOT_RECOVERY}) {
         MotorInterface m; m.state_=state;

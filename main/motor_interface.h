@@ -2,6 +2,7 @@
 
 #include "position_settlement.h"
 #include "park_shoulder_path.h"
+#include "position_move.h"
 
 #include <cstddef>
 #include <atomic>
@@ -280,6 +281,17 @@ public:
     bool IsFaultHoldOutputEnabled() const { return MOTOR_FAULT_HOLD_OUTPUT_ENABLE != 0; }
     // Latched diagnostic on ERROR entry. Not an active stop or torque proof.
     uint32_t GetHomeFaultDiagnostic() const { return home_fault_diagnostic_.load(); }
+    // CommandTask publishes a mailbox; only ServoTask consumes/executes it.
+    bool RequestPositionMove(const JointAngles& target);
+    bool IsPositionMoveBusy() const {
+        const auto status=move_status_.load();
+        return status==position_move::Status::ACCEPTED || status==position_move::Status::RUNNING;
+    }
+    bool SetPositionMoveSpeed(int speed);
+    position_move::Status GetPositionMoveRequestStatus() const { return move_request_status_.load(); }
+    const char* GetPositionMoveReason() const { return move_reason_.load(); }
+    int GetPositionMoveSpeed() const { return move_speed_.load(); }
+    position_move::Status GetPositionMoveStatus() const { return move_status_.load(); }
     bool CanExecuteMove() const {
         return GetState() == MotorInterfaceState::ARMED &&
                IsInitializationComplete() && IsCalibrationValid();
@@ -464,6 +476,19 @@ private:
     int64_t arm_start_us_ = 0;
     static constexpr int64_t ARM_TIMEOUT_US = 5000000;
     MotorCommandFrame hold_command_{};
+    SharedSnapshot<position_move::Request> move_request_;
+    std::atomic<int> move_speed_{position_move::SPEED_DEFAULT};
+    std::atomic<position_move::Status> move_status_{position_move::Status::IDLE};
+    std::atomic<uint32_t> move_epoch_{0};
+    position_move::Limiter move_trajectory_;
+    bool move_active_ = false; // ServoTask only
+    bool move_finished_ = false;
+    uint32_t move_processed_seq_ = 0;
+    std::atomic<position_move::Status> move_request_status_{position_move::Status::IDLE};
+    std::atomic<const char*> move_reason_{"NONE"};
+    int64_t move_deadline_us_ = 0;
+    bool ProcessPositionMove(int64_t now_us);
+
     enum class ParkPhase : uint8_t { PREPARE, MOVE };
     ParkPhase park_phase_ = ParkPhase::PREPARE;
     bool park_busy_ = false;

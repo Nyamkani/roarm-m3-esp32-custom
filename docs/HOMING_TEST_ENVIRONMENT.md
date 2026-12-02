@@ -1,5 +1,7 @@
 # Homing FSM — Test Environment and Regression Checklist
 
+> **Documentation scope — v0.2.3 (2026-12-02):** This procedure is for a HOME-execution-disabled build and read-only validation. Do NOT use its T217 expected-rejection step on current HOME-enabled bench firmware: that request can cause physical motion. Current actual PARK ID14 goal is 3024, not earlier numbers. For currently applicable commands and limits, use [CURRENT_FIRMWARE_COMMANDS.md](CURRENT_FIRMWARE_COMMANDS.md) and [documentation index](README.md). Historical sections below are retained for traceability.
+
 ## Scope
 
 The purpose of this environment is **compile/link validation and read-only serial checks** of the Home FSM code while `MOTOR_HOME_EXECUTION_ENABLE=0`. This is NOT a real Home movement test and does not prove the safety of an ID13 release.

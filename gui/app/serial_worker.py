@@ -9,6 +9,7 @@ from serial.tools import list_ports
 from PySide6.QtCore import QThread, Signal
 from app.protocol import LineDecoder, RequestGate, encode_command, validate_response
 from app.manual_control import ApprovedAction, parse_ack
+from app.position_move import PositionRequest
 
 
 class PortScanner(QThread):
@@ -30,6 +31,7 @@ class SerialWorker(QThread):
     result = Signal(str)
     idle = Signal()
     action_ack = Signal(object)
+    position_ack = Signal(object, float)
     action_written = Signal(str, float)
     failure = Signal(str)
 
@@ -39,7 +41,7 @@ class SerialWorker(QThread):
         self.port, self.baudrate = port, baudrate
         self.serial_factory = serial_factory
         self.gate = RequestGate(timeout)
-        self.commands: queue.Queue[str | ApprovedAction] = queue.Queue(maxsize=1)
+        self.commands: queue.Queue[str | ApprovedAction | PositionRequest] = queue.Queue(maxsize=1)
         self.stopping = threading.Event()
         self.accepting = threading.Event()
 
@@ -68,14 +70,24 @@ class SerialWorker(QThread):
         except queue.Full:
             return False
 
+    def submit_position(self, request: PositionRequest) -> bool:
+        if type(request) is not PositionRequest or not self.accepting.is_set() or self.stopping.is_set():
+            return False
+        try:
+            self.commands.put_nowait(request)
+            return True
+        except queue.Full:
+            return False
+
     def run(self) -> None:
         port = None
         decoder = LineDecoder()
         awaiting_action = False
+        position_pending: PositionRequest | None = None
         requested_sequence = 0
         requested_type = 'detailed'
         requested_run = 0
-        used_actions: set[ApprovedAction] = set()
+        used_actions: set[ApprovedAction | PositionRequest] = set()
         try:
             port = self.serial_factory(port=self.port, baudrate=self.baudrate,
                                        timeout=0.05, write_timeout=0.5,
@@ -92,11 +104,13 @@ class SerialWorker(QThread):
                         pass
                     else:
                         try:
-                            if type(text) is ApprovedAction:
+                            if type(text) in (ApprovedAction, PositionRequest):
                                 if text in used_actions:
                                     raise ValueError("Duplicate action authorization")
                                 command, wire = text.encode(time.monotonic())
-                                used_actions.add(text)
+                                # Repeated read-only polling needs no replay authorization history.
+                                if type(text) is ApprovedAction or text.kind in ("move", "speed", "stop"):
+                                    used_actions.add(text)
                             else:
                                 command, wire = encode_command(text, register_access=True)
                                 query = json.loads(wire)
@@ -104,13 +118,14 @@ class SerialWorker(QThread):
                                 requested_type = query.get('record_type', 'detailed')
                                 requested_run = query.get('run', 0)
                         except ValueError as exc:
-                            if type(text) is ApprovedAction:
+                            if type(text) in (ApprovedAction, PositionRequest):
                                 raise  # No silent action retry after failed authorization.
                             self.event.emit("ERROR", str(exc))
                             self.result.emit(f"전송 차단: {exc}")
                             self.idle.emit()
                         else:
-                            awaiting_action = type(text) is ApprovedAction
+                            position_pending = text if type(text) is PositionRequest else None
+                            awaiting_action = type(text) is ApprovedAction or (position_pending is not None and command == 102)
                             if awaiting_action:
                                 self.gate.begin_action(command, time.monotonic())
                             else:
@@ -120,7 +135,7 @@ class SerialWorker(QThread):
                             if port.write(wire) != len(wire):
                                 raise serial.SerialException("Incomplete serial write")
                             if awaiting_action:
-                                self.action_written.emit(text.name, time.monotonic())
+                                self.action_written.emit(text.name if type(text) is ApprovedAction else "POSITION_MOVE", time.monotonic())
                             self.event.emit("TX", wire.decode().strip())
                             self.result.emit(f"T{command} 전송 완료 / 응답 대기")
                 expired = self.gate.expired(time.monotonic())
@@ -139,7 +154,11 @@ class SerialWorker(QThread):
                         parse_ack(data, self.gate.pending)
                         awaiting_action = False
                         self.gate.pending = None
-                        self.action_ack.emit(data)
+                        if position_pending is not None:
+                            self.position_ack.emit(data, time.monotonic())
+                            position_pending = None
+                        else:
+                            self.action_ack.emit(data)
                         self.result.emit("Action ACK 수신 — 실제 완료 아님")
                         self.idle.emit()
                         continue
@@ -149,6 +168,8 @@ class SerialWorker(QThread):
                         if self.gate.receive(data, time.monotonic()) == "uncorrelated_error":
                             raise ValueError("T 없는 펌웨어 오류: 요청 상관관계 불명, 연결 종료")
                         continue  # accepted is never a completion/status update
+                    if position_pending is not None:
+                        position_pending.validate_reply(data)
                     try:
                         validate_response(data)
                     except ValueError as exc:
@@ -165,6 +186,7 @@ class SerialWorker(QThread):
                             raise ValueError('T232 run/type mismatch; request correlation uncertain')
                     result = self.gate.receive(data, time.monotonic())
                     if result is not None:
+                        position_pending = None
                         self.response_timed.emit(data, time.monotonic())
                         self.response.emit(data)
                         self.result.emit(result)

@@ -93,86 +93,128 @@ preserving the old move. Observed retarget coupling error <=1 count and maximum
 per-servo increment 5 counts. Physical output remains OFF; mechanical behavior
 and torque sharing are NOT TESTED.
 
-## General MOVE HOLD-stop and communication failure (baseline e4d0cbf)
+## T241 deceleration STOP (baseline 87d2433)
 
-`T241` was unused in the local command table. `{"T":241,"cmd":1}` requests
-ordinary MOVE stop, `{"T":241}` queries it. Exact fields only, cmd must be numeric
-1; duplicates/unknown fields/bools are rejected. Replies contain T, ok, status
-(ACCEPTED/QUERY/NOT_ALLOWED/INVALID_REQUEST), output_enabled, move_status, reason.
-T240/T234 keep their fields, with the additional move_status values below.
-Default build rejects submission: both MOVE and the independent
-`MOTOR_POSITION_STOP_OUTPUT_ENABLE` remain 0. No readiness flag is enabled.
-ACK means mailbox admission, not physical stop. Example default response:
-`{"T":241,"ok":false,"status":"NOT_ALLOWED","output_enabled":false,"move_status":"IDLE","reason":"NONE"}`.
+This section replaces the preceding encoder-capture STOP implementation.
+T241 request/query schemas and T240/T234 fields are unchanged. `SETTLING` is a new
+move_status string; clients must not interpret STOPPING or ACK as completion.
+`{"T":241,"cmd":1}` submits, `{"T":241}` queries. Both physical MOVE/STOP gates
+remain OFF, and initialization/calibration readiness stays unmodified. Default
+firmware rejects submission; only host fixtures enable simulated outputs.
 
-State path:
 ```
-RUNNING -> STOP_REQUESTED -> STOPPING -> STOPPED_HOLD
-                         \-> UNKNOWN (unsafe capture, feedback, TX, timeout)
-RUNNING -> SETTLED                        (normal completion, unchanged)
-active MOVE/STOP -> INTERRUPTED           (existing PARK/HOME/OFF transition)
+RUNNING -> STOP_REQUESTED -> STOPPING -> SETTLING -> STOPPED_HOLD
+                        \-> UNKNOWN (preflight/feedback/TX/timeout/clock error)
+normal MOVE -> SETTLED
+active STOP or STOPPED_HOLD -> PARK/HOME/OFF transition -> INTERRUPTED
 ```
 
-CommandTask is the single JSON producer. It CASes RUNNING to STOP_REQUESTED;
-ServoTask owns goals, limiter, observer, epoch and UART1. This mailbox is separate
-from servo_request_, so STOP cannot overwrite an OFF/PARK/HOME request. Existing
-control requests take priority at the idle transaction boundary. STOP suppresses
-new ordinary position writes while waiting for capture. A packet already being
-sent cannot be recalled. The ServoTask invalidates the pre-stop epoch before
-capture; a delayed old T102 publication cannot revive the trajectory. T102 is
-blocked during STOP and UNKNOWN. Consumer completion/retarget status uses CAS
-so it cannot erase an admitted STOP. A pending PARK/HOME/OFF transitions through
-the existing FSM and marks MOVE INTERRUPTED, rather than claiming STOPPED_HOLD.
+### Command velocity and shared deceleration
 
-Capture is deliberately conservative: all feedback fresh <=30ms, raw joint
-bounds valid, shoulder sum error <=10, absolute velocity <=50 raw and each
-actual-command delta <=5 counts. No forced shoulder mirroring. These numerical
-checks do NOT prove safe braking or absence of torque conflict. Unsafe capture
-returns UNKNOWN/STOP_HOLD_UNSAFE and follows existing ERROR handling; it does
-not send a new hold goal or command torque OFF. Accepted capture freezes all
-seven goals and resets the observer. STOPPED_HOLD requires successful final TX
-plus new feedback, +/-10 error, <=50 velocity, <=2 span and 200ms continuous
-stability. A 5s STOP deadline ends in UNKNOWN; no indefinite wait. Continued
-feedback mapping/tracking checks remain active during STOPPING.
+`Limiter::Advance` now records its actual normalized progress increase divided
+by actual elapsed microseconds. Progress is in millionths of a raw count, so
+this ratio is counts/s. It reflects fractional progress and the existing delayed
+update cap, not noisy integer encoder velocity and not an unconditional T240
+speed. Endpoint-limited progress gives a lower rate; a subsequent stationary
+update establishes zero. Begin/retarget clears rate history. STOP before the
+first positive-time Advance is UNKNOWN, rather than guessing a rate. Existing
+T102 target outputs, speed configuration and interpolation are unchanged.
 
-First communication failure now aborts ordinary MOVE/STOP immediately, increments
-its epoch and reports UNKNOWN/COMM_ERROR before the existing error counter can
-escalate the motor FSM. Failed feedback is invalidated by the existing path.
-Even if communication recovers and the generic output inhibit is cleared,
-ARMED+UNKNOWN suppresses position writes and T102 admission. UNKNOWN is deliberately
-latched for this phase (no automatic clear/resume API); operator investigation
-and a supervised restart are required before new ordinary MOVE. The servo may
-continue its last internally stored target: UNKNOWN is neither braking nor
-torque-off confirmation. Existing HOME/PARK communication/error handling is
-unchanged. A different valid target after STOPPED_HOLD uses first-MOVE admission;
-a retransmission of the interrupted target is REJECTED/INTERRUPTED_TARGET and
-keeps STOPPED_HOLD. No request ID exists to distinguish stale from deliberate
-identical resubmission. State transitions still invalidate old mailboxes.
+`position_stop.h` contains a separate fixed-size DecelerationLimiter. It starts
+at the last commanded integer goals with no encoder recapture or symmetry jump.
+All axes retain the MOVE direction ratios (signed axis distance / longest-axis
+distance). They share one scalar velocity and integrated displacement.
 
-T0 remains ArmCommandInterface::RequestStop -> RequestServoOff, an asynchronous
-no-park OFF request, not a hardware E-stop. Existing servo_request_ uses store
-for ON/OFF/PARK and CAS for scoped HOME: multiple legacy producers may overwrite
-a pending request (last store wins). This change does not claim to fix or provide
-safety-rated priority among those legacy commands. STOP itself cannot overwrite
-them. KCF silence does not cancel one-shot T102; heartbeat/streaming leases remain
-out of scope. GUI, PID, ST3215 and HOME/PARK algorithms are unchanged.
+Trial deceleration a = 300 counts/s^2. With commanded scalar rate v:
+- ideal time t = v/a;
+- conservative preflight distance d = v^2/(2a);
+- each axis distance = its signed direction ratio times d.
 
-Host tests compile actual MOVE, communication-failure, SYNC_WRITE gating,
-settlement and T241 JSON code with simulated UART/clock/feedback. Both output
-flags OFF, MOVE ON/STOP OFF, and both ON are tested only in host executables.
-They cover capture rejection, TX failure, stale feedback, timeout, STOP/T102,
-STOP/PARK/HOME/OFF boundaries, T0 parser, epoch invalidation, no replay and 200ms
-settlement. State boundary tests exercise the production ChangeState prefix;
-full HOME/PARK sequencing remains covered by existing dedicated regressions.
-They are deterministic interleaving tests, not real FreeRTOS scheduling/WCET tests.
-Before physical enable: validate deceleration/braking, inertia/gravity effects,
-paired shoulder torque, worst-case UART timing, independent E-stop and recovery
-policy. Actual hardware stop and torque safety: NOT TESTED.
+| v (counts/s) | ideal t | scalar d (counts) |
+|---|---|---|
+| 10 | 33.33ms | 0.1667 |
+| 100 | 333.33ms | 16.6667 |
+| 300 | 1s | 150 |
 
-Validation result for this change: all nine `tools/*check.py` host regressions
-passed; ESP-IDF v6.1 `idf.py -B build build` passed (binary 0x4ca80 bytes,
-70% app-partition space free); `git diff --check` passed. STOP host coverage also
-checks both STOP/PARK arrival orderings and repeated unchanged feedback cannot
-complete STOP. An initial host-only unused-type warning was fixed before the
-successful runs. ESP-IDF reports dependency Kconfig deprecation notices, not
-build failures. Build log: `build/move-stop-build.log` (local, not committed).
+Integrate the trapezoidal velocity profile up to zero, preserving fractional
+counts. Each update consumes at most five counts of scalar displacement. Long
+wall-clock delays still reduce velocity according to elapsed time, but excess
+travel is discarded (no backlog/catch-up). Thus actual generated distance can
+be shorter than the conservative preflight distance. These are command-space
+calculations, not actual motor braking predictions. Integer quantization can
+produce a one-count step after several fractional updates; it is not a claim
+that discrete per-tick count/dt equals the continuous speed exactly.
+
+Continuous endpoints of all seven coordinates must remain inside MOVE raw
+bounds before starting. Insufficient range is rejected, never clipped to pass.
+Starting commanded shoulder sum must be 4094 +/-1, directions opposed or zero.
+The continuous pair-sum interval must remain within +/-1; opposite signed
+truncation then yields the floor/ceiling of that sum. Every generated output is
+also checked for raw bounds, sum error <=1 and individual increment <=5. Final
+HOLD may retain a one-count quantization offset; no unilateral correction is
+added. No direction reversal or PARK algorithm reuse occurs.
+
+### ServoTask and faults
+
+CommandTask CASes RUNNING to STOP_REQUESTED. ServoTask invalidates the MOVE epoch,
+checks fresh valid feedback, joint range, measured coupling <=32 and per-axis
+tracking <=160, then initializes deceleration from its own previous command.
+Unknown rate, insufficient range or invalid commanded coupling produces
+UNKNOWN with STOP_RATE_UNAVAILABLE, STOP_INSUFFICIENT_RANGE or
+STOP_COMMAND_COUPLING respectively. Clock reversal reports STOP_CLOCK_ERROR;
+invalid command or generated increment reports STOP_INVALID_COMMAND or
+STOP_INCREMENT_ERROR. Feedback admission failure produces
+STOP_HOLD_UNSAFE/UNKNOWN (legacy reason name retained; no encoder HOLD is sent).
+Actual velocity is used by final settlement, not inserted as command velocity.
+No current-position capture threshold or stationary-speed prerequisite remains.
+
+STOPPING advances only the dedicated limiter; every cycle still checks actual
+feedback coupling/tracking. On zero command velocity it freezes goals, resets
+the shared observer and enters SETTLING. Successful final UART TX plus new fresh
+feedback must meet +/-10 position error, <=50 raw velocity, <=2 span and 200ms
+continuous stability before STOPPED_HOLD. A five-second total STOP deadline
+covers deceleration and settlement. Repeated feedback does not accumulate time.
+Clock reversal, invalid generated targets, stale feedback, UART or tracking
+fault yields UNKNOWN using the existing ERROR policy, with no automatic OFF.
+
+Existing OFF/PARK/HOME mailbox requests retain idle-boundary priority; STOP
+never overwrites that mailbox. A packet already in flight cannot be recalled.
+T102 is blocked in STOP_REQUESTED/STOPPING/SETTLING/UNKNOWN. Identical interrupted
+target retransmission after STOPPED_HOLD remains rejected; a different target
+must pass normal first-MOVE admission. STOPPED_HOLD now becomes INTERRUPTED on
+subsequent motor-state changes, and cannot remain current after a new ARM cycle.
+No historical STOP result field was added. Epoch invalidation is unchanged.
+
+First UART failure aborts MOVE/STOP immediately and invalidates feedback/epoch.
+Even if generic communication recovers, ARMED+UNKNOWN suppresses new position
+writes and T102; no trajectory restarts. UNKNOWN remains latched for this phase,
+requiring operator investigation and supervised restart. Servos may continue
+executing their previously stored goals. UNKNOWN is not physical braking or
+Torque OFF verification.
+
+T0 remains asynchronous no-park OFF, not hardware E-stop. KCF command silence
+does not cancel one-shot T102. Existing legacy ON/OFF/PARK mailbox stores may
+overwrite each other; safety-rated arbitration and heartbeat are out of scope.
+
+### Verification and remaining risk
+
+Host tests reuse actual MOVE/STOP adapter, ChangeState prefix, communication
+failure and SYNC_WRITE gating plus real JSON parsing and settlement. Tests cover
+10/100/300 rates, both directions, pair offsets -1/0/+1, fixed/irregular/long-delay
+updates, analytic velocity/distance, no-history rejection, insufficient range,
+invalid/backward time, runtime feedback faults, request races, no replay,
+duplicate feedback and STOPPED_HOLD state transitions. Output gate combinations
+OFF/OFF, ON/OFF and simulated ON/ON are tested. Existing 1350 retarget replacements
+remain covered. These deterministic tests do not exercise real FreeRTOS timing.
+
+Before physical enable: inertia/gravity, actual deceleration vs command rate,
+PID response, shoulder load sharing, bounds/calibration margin, current/heat,
+oscillation, UART timing and independent hardware E-stop need validation.
+300 counts/s^2 is a software trial parameter, NOT a proven mechanical safety
+value. Mechanical braking, torque safety and FreeRTOS concurrency: NOT TESTED.
+
+Validation: nine host regression scripts PASS, including existing HOME/PARK,
+T232/T233 and 1350 retargets. Deceleration test maximum observed pair-sum error:
+1 count; maximum individual increment: 5 counts. ESP-IDF v6.1 project build PASS;
+local log `build/deceleration-stop-build.log`. `git diff --check` PASS. Original
+worktree untouched; no commit/push/PR/flash/motor operation.

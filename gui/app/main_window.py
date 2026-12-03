@@ -22,6 +22,8 @@ from app.widgets.status_panel import StatusPanel
 from app.widgets.pose_view import PoseView
 from app.manual_control import ApprovedAction, ManualController
 from app.widgets.manual_panel import ManualPanel
+from app.position_move import PositionController, PositionRequest
+from app.widgets.position_panel import PositionPanel
 
 
 class MainWindow(QMainWindow):
@@ -36,6 +38,7 @@ class MainWindow(QMainWindow):
         self.closing = False
         self.next_poll = {211: 0.0, 221: 0.0}
         self.control = ManualController()
+        self.position = PositionController()
         self.diagnostics = Diagnostics()
         self.faults = FaultMonitor()
         self.send_not_before = 0.0
@@ -47,6 +50,9 @@ class MainWindow(QMainWindow):
         self.command = CommandPanel()
         self.status = StatusPanel()
         self.manual = ManualPanel()
+        self.position_panel = PositionPanel()
+        self.position_panel.requested.connect(self.start_position)
+        self.position_panel.approved.connect(lambda yes: self.position.confirm(yes, time.monotonic()))
         self.safety = SafetyPanel()
         self.manual.layout().insertWidget(0, self.safety)
         self.fault_panel = FaultPanel()
@@ -70,6 +76,10 @@ class MainWindow(QMainWindow):
         self.control_tabs = QTabWidget()
         self.control_tabs.addTab(self.status, "Status")
         self.control_tabs.addTab(self.manual, "Manual Control")
+        self.position_scroll = QScrollArea()
+        self.position_scroll.setWidgetResizable(True)
+        self.position_scroll.setWidget(self.position_panel)
+        self.control_tabs.addTab(self.position_scroll, "Position Move")
         self.control_tabs.addTab(self.fault_panel, "Error / Fault")
         split.addWidget(self.control_tabs)
         right = QWidget()
@@ -147,6 +157,7 @@ class MainWindow(QMainWindow):
         self.worker.event.connect(self.handle_log)
         self.worker.response_timed.connect(self.handle_response)
         self.worker.action_ack.connect(self.handle_ack)
+        self.worker.position_ack.connect(self.handle_position_ack)
         self.worker.action_written.connect(self.handle_action_written)
         self.worker.failure.connect(self.handle_failure)
         self.worker.result.connect(self.command.result.setText)
@@ -158,6 +169,7 @@ class MainWindow(QMainWindow):
     def disconnect_port(self) -> None:
         self.registers.model.stop("연결이 끊어져 이전 결과를 보존했습니다.")
         self.control.connection(False, time.monotonic())
+        self.position.connection(False)
         self.faults.connection(False)
         self.stop_diagnostics()
         self.command.stop_polling()
@@ -175,6 +187,7 @@ class MainWindow(QMainWindow):
         self.connected = connected and not self.closing
         self.tracking.connection(self.connected)
         self.control.connection(self.connected, time.monotonic())
+        self.position.connection(self.connected)
         self.faults.connection(self.connected)
         self.busy = False
         self.command.stop_polling()
@@ -212,7 +225,7 @@ class MainWindow(QMainWindow):
                 raise ValueError('Position Tracking 조회 작업 진행 중; 중지 후 수동 T232 사용')
             if command == 232 and time.monotonic() < self.tracking.capture.next_due:
                 raise ValueError('T232 최소 간격 500 ms')
-            if not internal and self.control.active:
+            if not internal and (self.control.active or self.position.phase != "IDLE"):
                 raise ValueError("제어 작업 승인/ACK 확인 중; 조회는 스케줄러가 수행합니다")
             if time.monotonic() < self.send_not_before:
                 raise ValueError("요청 최소 간격 200 ms; 잠시 후 조회하세요")
@@ -241,7 +254,7 @@ class MainWindow(QMainWindow):
     def request_finished(self) -> None:
         self.busy = False
         self.command.ready(self.connected)
-        self.manual.refresh(self.control, time.monotonic())
+        self.refresh_control_status(time.monotonic())
 
     @Slot(object, float)
     def handle_response(self, data: dict[str, Any], received_at: float | None = None) -> None:
@@ -249,7 +262,8 @@ class MainWindow(QMainWindow):
             return
         self.control.response(data, time.monotonic() if received_at is None else received_at)
         self.registers.model.response(data, self.control, time.monotonic() if received_at is None else received_at)
-        if data["T"] != 233:
+        self.position.response(data, self.control, time.monotonic() if received_at is None else received_at)
+        if data["T"] not in (233,240,241):
             self.status.update_response(data)
         new_fault = self.faults.response(data)
         if self.diagnostics.response(data):
@@ -282,6 +296,9 @@ class MainWindow(QMainWindow):
         if kind == "ESP-IDF" and any(marker in text for marker in ("rst:0x", "ESP-ROM:", "boot: ESP-IDF")):
             self.registers.model.stop("재부팅 의심 — 이전 결과 보존, T211 재확인 필요")
             self.control.status_at = None
+            self.position.fail("재부팅 의심 — 펌웨어 재조회 필요")
+            self.position.cache.clear()
+            self.position.feedback = None
         self.diagnostics.log(kind, text)
         self.faults.log(kind, text)
 
@@ -292,6 +309,13 @@ class MainWindow(QMainWindow):
         self.pose.fsm_text = f"FSM: {s.get('state', 'UNKNOWN')} / {s.get('operation', 'UNKNOWN')} / {s.get('home_phase', 'UNKNOWN')} / stage={self.control.home.get('home_stage', 'UNKNOWN')} (last T229) / T211 {'FRESH' if self.control.fresh(now) else 'STALE'}; ERROR phase may be historical"
         self.registers.refresh(self.control, now)
         self.manual.refresh(self.control, now)
+        self.position_panel.refresh(self.position, self.control, now)
+        if self.position.reserved:
+            for button in self.manual.buttons.values():
+                button.setEnabled(False)
+                button.setToolTip('POSITION 작업/UNKNOWN 재동기화 필요')
+        if self.position.execution or self.position.phase != 'IDLE':
+            self.manual.reconcile_button.setEnabled(False)
         self.faults.terminal(self.control)
         self.safety.refresh(self.control, now)
         self.fault_panel.refresh(self.faults, self.control, self.diagnostics.report, now)
@@ -320,11 +344,15 @@ class MainWindow(QMainWindow):
         if log_state != self.control_log_state:
             self.log.append("CONTROL", " / ".join(log_state))
             self.control_log_state = log_state
+        if self.position.phase == 'CONFIRM':
+            self.position_panel.confirm(self.position)
         if self.control.phase == "CONFIRM":
             self.manual.confirm(self.control.name)
         if not self.connected or self.busy:
             return
         if now < self.send_not_before:
+            return
+        if not self.control.active and self.control.sync_phase == 'IDLE' and self.schedule_position(now):
             return
         request = self.control.request(now)
         if isinstance(request, ApprovedAction):
@@ -381,6 +409,8 @@ class MainWindow(QMainWindow):
     @Slot(int)
     def start_register_read(self, servo_id: int) -> None:
         try:
+            if self.position.reserved:
+                raise ValueError('POSITION 작업/UNKNOWN 중 Register Read 차단')
             self.registers.model.start(servo_id, self.control, time.monotonic())
         except ValueError as exc:
             self.registers.model.message = str(exc)
@@ -413,6 +443,8 @@ class MainWindow(QMainWindow):
         try:
             if not self.connected:
                 raise ValueError("Connection lost")
+            if self.position.reserved:
+                raise ValueError('POSITION 작업/UNKNOWN: 펌웨어 상태 재동기화 필요')
             # The action context reserves priority immediately. busy belongs to
             # the existing transaction and is NOT cleared, cancelled or bypassed.
             self.control.start(name, now)
@@ -428,14 +460,17 @@ class MainWindow(QMainWindow):
 
     @Slot(str, float)
     def handle_action_written(self, name: str, written_at: float) -> None:
+        if name == 'POSITION_MOVE':
+            self.position.message = 'SERIAL_WRITTEN T102 / ACK 대기 — 완료 아님'
+            return
         elapsed = max(0, written_at - self.control.started) * 1000
         self.request_notice(f"SERIAL_WRITTEN: {name} / 클릭→write {elapsed:.0f} ms / ACK 대기, 완료 아님")
 
     @Slot()
     def reconcile_status(self) -> None:
         try:
-            if self.busy or not self.connected:
-                raise ValueError("연결과 현재 UART 요청 완료를 확인하세요")
+            if self.busy or not self.connected or self.position.execution or self.position.phase != 'IDLE':
+                raise ValueError("연결과 현재 UART/POSITION 요청 완료를 확인하세요")
             self.control.reconcile(time.monotonic())
         except ValueError as exc:
             self.log.append("ERROR", str(exc))
@@ -465,6 +500,50 @@ class MainWindow(QMainWindow):
         # Block immediately on failure, before the worker finally closes the port.
         self.connection_changed(False, "Communication failure: " + message)
         self.refresh_control_status(time.monotonic())
+
+    @Slot(str)
+    def start_position(self, kind: str) -> None:
+        now = time.monotonic()
+        try:
+            if kind == 'load':
+                values = self.position.load_feedback(now)
+                for field, value in zip(self.position_panel.inputs.values(), values):
+                    field.setText(format(value, '.12g'))
+            elif kind == 'refresh':
+                self.position.reconcile(self.control, now)
+            else:
+                if self.registers.model.active:
+                    raise ValueError('Register Diagnostics 완료 후 요청하세요')
+                values = self.position_panel.values() if kind == 'move' else (self.position_panel.speed.value(),) if kind == 'speed' else ()
+                self.position.start(kind, values, self.control, now)
+            self.log.append('POSITION_REQUEST', kind + ' / ' + self.position.message)
+        except ValueError as exc:
+            self.position.message = '접수 거부: ' + str(exc)
+            self.log.append('ERROR', self.position.message)
+        self.refresh_control_status(now)
+
+    def schedule_position(self, now: float) -> bool:
+        request = self.position.request(self.control, now)
+        if isinstance(request, PositionRequest):
+            if self.worker is None or not self.worker.submit_position(request):
+                self.position.fail('Worker 요청 등록 실패; 재전송 없음')
+            else:
+                if request.kind == 'move':
+                    self.control.park_verified = False
+                self.busy = True
+                self.send_not_before = now+.2
+                self.command.ready(False)
+        elif isinstance(request, int):
+            if not self.send_command(json.dumps({'T':request}), internal=True, best_effort=True):
+                self.position.fail('상태 요청 등록 실패')
+        return request is not None or self.position.phase != 'IDLE' or self.position.execution
+
+    @Slot(object, float)
+    def handle_position_ack(self, data: dict, received_at: float) -> None:
+        if self.connected:
+            self.position.ack(data, received_at)
+            self.log.append('POSITION_ACK', json.dumps(data) + ' / 완료 아님')
+            self.refresh_control_status(time.monotonic())
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.closing = True

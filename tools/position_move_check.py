@@ -27,6 +27,7 @@ assert 'calibration_valid_.store(true)' not in s
 (d/'motor_interface.h').write_text(r"""
 #pragma once
 #include "position_move.h"
+#include "position_stop.h"
 #include "position_settlement.h"
 #include "joint_mapper.h"
 #include <atomic>
@@ -75,6 +76,7 @@ struct MotorInterface {
  std::atomic<position_move::Status> move_request_status_{position_move::Status::IDLE};
  std::atomic<const char*> move_reason_{"NONE"};int64_t move_deadline_us_=0;
  MotorCommandFrame hold_command_,cycle_command_,move_stop_goal_;
+ position_move::DecelerationLimiter move_stop_;
  MotorFeedbackFrame cycle_feedback_;
  position_settlement::Observer position_settlement_;
  bool cycle_write_sent_=true;
@@ -148,96 +150,155 @@ MotorInterface motor_interface;
 void SpeedJson(const char* text){auto root=cJSON_Parse(text);const cJSON* type=cJSON_GetObjectItemCaseSensitive(root,"T");HANDLER cJSON_Delete(root);}
 const char* target=R"({"T":102,"base":0.1,"shoulder":0.1,"elbow":1.7,"wrist":0,"roll":0,"hand":3.14})";
 
+
+void deceleration_tests(){
+ using namespace position_move;
+ int max_pair=0,max_step=0;
+ for(int speed:{10,100,300}) for(int offset:{-1,0,1}) for(int sign:{-1,1}) for(int timing:{0,1,2}) {
+  Goals start{2047,2000,int16_t(2094+offset),2047,2047,2047,2047},goal=start;
+  goal[0]+=sign*500;goal[1]+=sign*400;goal[2]=4094-goal[1];goal[3]+=sign*300;
+  Limiter move;assert(move.Begin(start,goal,speed,0,StartSource::COMMANDED_RETARGET));assert(move.Advance(10000));
+  DecelerationLimiter stop;assert(stop.Begin(move,move.Current(),10000));
+  auto first=move.Current(),old=first;
+  assert(stop.Current()==first);assert(std::abs(stop.Velocity()-speed)<1e-9);
+  assert(std::abs(stop.PlannedDistance()-speed*speed/600.0)<1e-9);
+  int64_t now=10000;
+  for(int n=0;n<400 && !stop.Finished();++n){
+   int dt=timing==0?10000:timing==1?(n%3==0?5000:n%3==1?10000:17000):2000000;
+   now+=dt;auto v=stop.Velocity();assert(stop.Advance(now));
+   assert(stop.Velocity()<=v && stop.Velocity()<=speed);
+   assert(std::abs(stop.Velocity()-std::max(0.0,v-300.0*dt/1000000.0))<1e-9);
+   auto q=stop.Current();int pair=std::abs(q[1]+q[2]-4094);max_pair=std::max(max_pair,pair);assert(pair<=1);
+   for(unsigned i=0;i<7;++i){int step=q[i]-old[i];max_step=std::max(max_step,std::abs(step));assert(std::abs(step)<=5);
+    assert(int64_t(step)*(goal[i]-start[i])>=0);
+   }
+   old=q;
+  }
+  assert(stop.Finished());
+  if(timing!=2) {
+   const double expected_distance=speed*speed/600.0;
+   for(unsigned i=0;i<7;++i)
+    assert(std::abs(double(old[i]-first[i])-double(goal[i]-start[i])/500.0*expected_distance)<1.000001);
+  }
+  assert(stop.Advance(now+1000000));assert(stop.Current()==old);
+  assert(!stop.Advance(now-1));
+ }
+ Goals a{2047,2047,2047,2047,2047,2047,2047},b=a;b[0]+=500;
+ Limiter move;DecelerationLimiter stop;assert(move.Begin(a,b,300,0));
+ assert(!stop.Begin(move,move.Current(),0)); // No rate history.
+ assert(std::strcmp(stop.Error(),"STOP_RATE_UNAVAILABLE")==0);
+ assert(move.Advance(10000));assert(!stop.Begin(move,move.Current(),-1));
+ a[0]=4090;b=a;b[0]=4095;assert(move.Begin(a,b,300,0));assert(move.Advance(10000));
+ assert(!stop.Begin(move,move.Current(),10000)); // Remaining range < braking distance.
+ assert(std::strcmp(stop.Error(),"STOP_INSUFFICIENT_RANGE")==0);
+ a[0]=2047;b=a;b[0]+=2;assert(move.Begin(a,b,300,0));assert(move.Advance(10000));
+ assert(stop.Begin(move,move.Current(),10000));assert(std::abs(stop.Velocity()-200.0)<1e-9);
+ assert(move.Advance(20000));assert(stop.Begin(move,move.Current(),20000));assert(stop.Finished());
+ std::cout<<"PASS deceleration 10/100/300, fixed/irregular/delayed, max coupling="<<max_pair<<", max increment="<<max_step<<"\n";
+}
 void stop_tests(){
  using S=position_move::Status;
 #if MOTOR_POSITION_MOVE_OUTPUT_ENABLE && MOTOR_POSITION_STOP_OUTPUT_ENABLE
  using R=ArmCommandInterface::CommandResult;
- MotorInterface m;ArmCommandInterface p(m);
- assert(p.HandleJsonCommand(target)==R::ACCEPTED);assert(m.ProcessPositionMove(clock_us));
- m.FeedbackTick();auto epoch=m.move_epoch_.load();
- assert(m.RequestPositionMoveStop());assert(m.GetPositionMoveStatus()==S::STOP_REQUESTED);
- assert(!m.RequestPositionMoveStop());assert(p.HandleJsonCommand(target)==R::MOTOR_UNAVAILABLE);
- m.CommSyncWrite();assert(m.tx_count==0);
- assert(m.ProcessPositionMove(clock_us));assert(m.GetPositionMoveStatus()==S::STOPPING);
- assert(m.move_epoch_>epoch && m.offs==0);
- m.CommSyncWrite();assert(m.tx_count==1);
- auto captured=m.hold_command_;m.Complete();assert(m.GetPositionMoveStatus()==S::STOPPING);
- // Wall time and the same feedback frame never constitute settlement.
- clock_us+=10000;m.FeedbackTick();m.Complete();
- for(int n=0;n<25;++n){clock_us+=10000;m.Complete();}
- assert(m.GetPositionMoveStatus()==S::STOPPING);
- for(int n=0;n<30;++n){clock_us+=10000;assert(m.ProcessPositionMove(clock_us));m.FeedbackTick();m.Complete();}
- assert(m.GetPositionMoveStatus()==S::STOPPED_HOLD && !m.move_active_);
- assert(p.HandleJsonCommand(target)==R::ACCEPTED);assert(m.ProcessPositionMove(clock_us));
- assert(m.GetPositionMoveStatus()==S::STOPPED_HOLD && m.GetPositionMoveRequestStatus()==S::REJECTED);
- for(unsigned i=0;i<7;++i)assert(m.hold_command_.motors[i].target_position==captured.motors[i].target_position);
- // Stale, fast, excessive capture jump, coupling, range, timeout, UART failure.
- for(int fault=0;fault<7;++fault){
-  MotorInterface x;ArmCommandInterface px(x);
-  assert(px.HandleJsonCommand(target)==R::ACCEPTED);assert(x.ProcessPositionMove(clock_us));x.FeedbackTick();
-  assert(x.RequestPositionMoveStop());
-  if(fault==0)x.cycle_feedback_.motors[0].timestamp_us=clock_us-30001;
-  if(fault==1)x.cycle_feedback_.motors[0].velocity=51;
-  if(fault==2)x.cycle_feedback_.motors[0].position+=6;
-  if(fault==3){x.cycle_feedback_.motors[2].position+=11;x.hold_command_.motors[2].target_position+=11;}
-  if(fault==4){x.cycle_feedback_.motors[1].position=1022;x.hold_command_.motors[1].target_position=1022;}
-  if(fault<5)assert(!x.ProcessPositionMove(clock_us));
-  else if(fault==5){assert(x.ProcessPositionMove(clock_us));clock_us=x.move_deadline_us_+1;assert(!x.ProcessPositionMove(clock_us));}
-  else x.HandleCommunicationFailure();
-  assert(x.GetPositionMoveStatus()==S::UNKNOWN && !x.move_active_ && x.offs==0);
-  assert(px.HandleJsonCommand(target)==R::MOTOR_UNAVAILABLE);
+ auto prime=[](MotorInterface& m){
+  ArmCommandInterface p(m);assert(p.HandleJsonCommand(target)==R::ACCEPTED);assert(m.ProcessPositionMove(clock_us));
+  clock_us+=10000;assert(m.ProcessPositionMove(clock_us));m.FeedbackTick();m.comm_cycle_start_us_=clock_us;
+ };
+ for(int speed:{10,100,300}) {
+  MotorInterface m;m.move_speed_=speed;ArmCommandInterface p(m);prime(m);
+  auto initial=m.hold_command_;auto epoch=m.move_epoch_.load();
+  assert(m.RequestPositionMoveStop());assert(!m.RequestPositionMoveStop());
+  assert(p.HandleJsonCommand(target)==R::MOTOR_UNAVAILABLE);
+  m.CommSyncWrite();assert(m.tx_count==0);
+  assert(m.ProcessPositionMove(clock_us));assert(m.GetPositionMoveStatus()==S::STOPPING && m.move_epoch_>epoch);
+  for(unsigned i=0;i<7;++i)assert(m.hold_command_.motors[i].target_position==initial.motors[i].target_position);
+  m.CommSyncWrite();assert(m.tx_count==1);m.Complete();assert(m.GetPositionMoveStatus()==S::STOPPING);
+  int n=0;
+  while(m.GetPositionMoveStatus()==S::STOPPING && ++n<200){
+   clock_us+=n%3==0?5000:n%3==1?10000:17000;m.FeedbackTick();
+   auto old=m.hold_command_;assert(m.ProcessPositionMove(clock_us));
+   assert(p.HandleJsonCommand(target)==R::MOTOR_UNAVAILABLE);assert(!m.RequestPositionMoveStop());
+   for(unsigned i=0;i<7;++i)assert(std::abs(m.hold_command_.motors[i].target_position-old.motors[i].target_position)<=5);
+   assert(std::abs(m.hold_command_.motors[1].target_position+m.hold_command_.motors[2].target_position-4094)<=1);
+   m.FeedbackTick();m.Complete();
+  }
+  assert(m.GetPositionMoveStatus()==S::SETTLING);
+  assert(p.HandleJsonCommand(target)==R::MOTOR_UNAVAILABLE);
+  auto held=m.hold_command_;clock_us+=10000;m.FeedbackTick();m.Complete();
+  for(int k=0;k<25;++k){clock_us+=10000;m.Complete();}
+  assert(m.GetPositionMoveStatus()==S::SETTLING); // Repeated old feedback cannot finish.
+  for(int k=0;k<30;++k){clock_us+=10000;m.FeedbackTick();assert(m.ProcessPositionMove(clock_us));m.Complete();}
+  assert(m.GetPositionMoveStatus()==S::STOPPED_HOLD && !m.move_active_ && m.offs==0);
+  assert(p.HandleJsonCommand(target)==R::ACCEPTED);assert(m.ProcessPositionMove(clock_us));
+  assert(m.GetPositionMoveStatus()==S::STOPPED_HOLD && m.GetPositionMoveRequestStatus()==S::REJECTED);
+  for(unsigned i=0;i<7;++i)assert(m.hold_command_.motors[i].target_position==held.motors[i].target_position);
+  m.ChangeState(speed==10?MotorInterfaceState::PARKING:speed==100?MotorInterfaceState::HOMING:MotorInterfaceState::DISARMING);
+  assert(m.GetPositionMoveStatus()==S::INTERRUPTED);m.ChangeState(MotorInterfaceState::ARMED);
+  assert(m.GetPositionMoveStatus()!=S::STOPPED_HOLD);
  }
- // STOP has a separate mailbox: queued T102 is invalidated, not substituted for HOLD.
- MotorInterface race;ArmCommandInterface pr(race);
- assert(pr.HandleJsonCommand(target)==R::ACCEPTED);assert(race.ProcessPositionMove(clock_us));race.FeedbackTick();
+ for(int fault=0;fault<8;++fault){
+  MotorInterface m;ArmCommandInterface p(m);prime(m);assert(m.RequestPositionMoveStop());
+  if(fault==0)m.cycle_feedback_.motors[0].timestamp_us=clock_us-30001;
+  if(fault==1)m.cycle_feedback_.motors[0].valid=false;
+  if(fault==2)m.cycle_feedback_.motors[0].position+=161;
+  if(fault==3)m.cycle_feedback_.motors[2].position+=33;
+  if(fault==4)m.cycle_feedback_.motors[1].position=1022;
+  if(fault<5)assert(!m.ProcessPositionMove(clock_us));
+  else {
+   assert(m.ProcessPositionMove(clock_us));
+   if(fault==5){clock_us=m.move_deadline_us_+1;assert(!m.ProcessPositionMove(clock_us));}
+   if(fault==6)m.HandleCommunicationFailure();
+   if(fault==7){m.tx_result=ESP_FAIL;m.CommSyncWrite();}
+  }
+  assert(m.GetPositionMoveStatus()==S::UNKNOWN && !m.move_active_ && m.offs==0);
+  assert(p.HandleJsonCommand(target)==R::MOTOR_UNAVAILABLE);
+  m.output_inhibit_=false;auto tx=m.tx_count;m.CommSyncWrite();assert(m.tx_count==tx);
+ }
+ MotorInterface unknown;ArmCommandInterface pu(unknown);
+ assert(pu.HandleJsonCommand(target)==R::ACCEPTED);assert(unknown.ProcessPositionMove(clock_us));
+ assert(unknown.RequestPositionMoveStop());assert(!unknown.ProcessPositionMove(clock_us));
+ assert(unknown.GetPositionMoveStatus()==S::UNKNOWN); // Missing velocity history.
+
+ // Production handling of preflight range failure and errors after deceleration starts.
+ for(int fault=0;fault<4;++fault) {
+  MotorInterface m;prime(m);
+  if(fault==0) {
+   position_move::Goals a{4090,2047,2047,2047,2047,2047,2047},b=a;b[0]=4095;
+   assert(m.move_trajectory_.Begin(a,b,300,clock_us-10000));assert(m.move_trajectory_.Advance(clock_us));
+   for(unsigned i=0;i<7;++i)m.hold_command_.motors[i].target_position=m.move_trajectory_.Current()[i];
+   m.FeedbackTick();
+  }
+  assert(m.RequestPositionMoveStop());
+  if(fault==0) assert(!m.ProcessPositionMove(clock_us));
+  else {
+   assert(m.ProcessPositionMove(clock_us));
+   if(fault==1)m.cycle_feedback_.motors[0].position+=161;
+   if(fault==2)m.cycle_feedback_.motors[2].position+=33;
+   if(fault==3)clock_us-=1;
+   assert(!m.ProcessPositionMove(clock_us));
+  }
+  assert(m.GetPositionMoveStatus()==S::UNKNOWN && m.offs==0 && m.tx_count==0);
+  if(fault==0)assert(std::strcmp(m.GetPositionMoveReason(),"STOP_INSUFFICIENT_RANGE")==0);
+  if(fault==3)assert(std::strcmp(m.GetPositionMoveReason(),"STOP_CLOCK_ERROR")==0);
+ }
+ MotorInterface race;ArmCommandInterface pr(race);prime(race);
  after_publish=[&](){assert(race.RequestPositionMoveStop());};
  assert(pr.HandleJsonCommand(target)==R::ACCEPTED);after_publish={};
- assert(race.GetPositionMoveStatus()==S::STOP_REQUESTED);assert(race.ProcessPositionMove(clock_us));
- assert(race.GetPositionMoveStatus()==S::STOPPING);
- // OFF/PARK/HOME retain the existing state-machine boundary priority.
- for(auto request:{ServoRequest::OFF,ServoRequest::PARK,ServoRequest::HOME}){
-  MotorInterface x;ArmCommandInterface px(x);
-  assert(px.HandleJsonCommand(target)==R::ACCEPTED);assert(x.ProcessPositionMove(clock_us));x.FeedbackTick();
-  assert(x.RequestPositionMoveStop());assert(x.ProcessPositionMove(clock_us));
-  x.servo_request_=request;auto held=x.hold_command_;
-  assert(x.ProcessPositionMove(clock_us));
-  auto next=request==ServoRequest::PARK?MotorInterfaceState::PARKING:request==ServoRequest::HOME?MotorInterfaceState::HOMING:MotorInterfaceState::DISARMING;
-  x.ChangeState(next);assert(x.GetPositionMoveStatus()==S::INTERRUPTED && !x.move_active_);
-  for(unsigned i=0;i<7;++i)assert(held.motors[i].target_position==x.hold_command_.motors[i].target_position);
+ assert(race.ProcessPositionMove(clock_us));assert(race.GetPositionMoveStatus()==S::STOPPING);
+ for(auto request:{ServoRequest::OFF,ServoRequest::PARK,ServoRequest::HOME}) for(int order:{0,1,2}) {
+  MotorInterface m;ArmCommandInterface p(m);prime(m);
+  if(order==0){m.servo_request_=request;assert(!m.RequestPositionMoveStop());}
+  else {assert(m.RequestPositionMoveStop());if(order==2)assert(m.ProcessPositionMove(clock_us));m.servo_request_=request;}
+  auto held=m.hold_command_;assert(m.ProcessPositionMove(clock_us));
+  for(unsigned i=0;i<7;++i)assert(held.motors[i].target_position==m.hold_command_.motors[i].target_position);
+  m.ChangeState(request==ServoRequest::PARK?MotorInterfaceState::PARKING:request==ServoRequest::HOME?MotorInterfaceState::HOMING:MotorInterfaceState::DISARMING);
+  assert(m.GetPositionMoveStatus()==S::INTERRUPTED && !m.move_active_);
  }
- // Both producer orderings before ServoTask consumes either request.
- for(bool stop_first:{false,true}) {
-  MotorInterface x;ArmCommandInterface px(x);
-  assert(px.HandleJsonCommand(target)==R::ACCEPTED);assert(x.ProcessPositionMove(clock_us));x.FeedbackTick();
-  if(stop_first){assert(x.RequestPositionMoveStop());x.RequestServoPark();}
-  else{x.RequestServoPark();assert(!x.RequestPositionMoveStop());}
-  auto old=x.hold_command_;assert(x.ProcessPositionMove(clock_us));
-  for(unsigned i=0;i<7;++i)assert(old.motors[i].target_position==x.hold_command_.motors[i].target_position);
-  x.ChangeState(MotorInterfaceState::PARKING);assert(x.GetPositionMoveStatus()==S::INTERRUPTED);
- }
- MotorInterface transition;ArmCommandInterface pt(transition);
- assert(pt.HandleJsonCommand(target)==R::ACCEPTED);assert(transition.ProcessPositionMove(clock_us));
- assert(transition.RequestPositionMoveStop());transition.ChangeState(MotorInterfaceState::PARKING);
- assert(transition.GetPositionMoveStatus()==S::INTERRUPTED && !transition.move_active_);
- // First communication failure, before ERROR escalation, invalidates the mailbox.
- MotorInterface comm;ArmCommandInterface pc(comm);
- assert(pc.HandleJsonCommand(target)==R::ACCEPTED);assert(comm.ProcessPositionMove(clock_us));
- epoch=comm.move_epoch_;comm.HandleCommunicationFailure();
- assert(comm.GetPositionMoveStatus()==S::UNKNOWN && comm.move_epoch_>epoch && comm.output_inhibit_);
- assert(comm.ProcessPositionMove(clock_us));assert(!comm.move_active_);
- comm.output_inhibit_=false;comm.CommSyncWrite();assert(comm.tx_count==0);
- MotorInterface tx;ArmCommandInterface ptx(tx);
- assert(ptx.HandleJsonCommand(target)==R::ACCEPTED);assert(tx.ProcessPositionMove(clock_us));tx.FeedbackTick();
- assert(tx.RequestPositionMoveStop());assert(tx.ProcessPositionMove(clock_us));
- tx.tx_result=ESP_FAIL;tx.CommSyncWrite();assert(tx.GetPositionMoveStatus()==S::UNKNOWN && tx.offs==0);
- // T0 during STOPPING uses the unchanged real parser -> OFF mailbox.
- MotorInterface off;ArmCommandInterface poff(off);
- assert(poff.HandleJsonCommand(target)==R::ACCEPTED);assert(off.ProcessPositionMove(clock_us));off.FeedbackTick();
+ MotorInterface off;ArmCommandInterface poff(off);prime(off);
  assert(off.RequestPositionMoveStop());assert(off.ProcessPositionMove(clock_us));
  poff.HandleJsonCommand(R"({"T":0})");assert(off.servo_request_==ServoRequest::OFF);
  off.CommSyncWrite();assert(off.tx_count==0);
- off.ChangeState(MotorInterfaceState::DISARMING);assert(off.GetPositionMoveStatus()==S::INTERRUPTED);
- std::cout<<"PASS STOP request/settlement, stale/velocity/coupling/range, timeout/UART, epochs and control priority\n";
+ std::cout<<"PASS production deceleration STOP/SETTLING, invalid feedback/TX/timeout, no replay, control priority and post-stop state transitions\n";
 #else
  MotorInterface x;x.move_status_=S::RUNNING;assert(!x.RequestPositionMoveStop());
 #endif
@@ -325,7 +386,7 @@ void retarget_tests(){
           <<", max per-servo increment="<<max_step<<"\n";
 }
 int main(){
- trajectory_tests();retarget_tests();stop_tests();
+ trajectory_tests();retarget_tests();deceleration_tests();stop_tests();
  using R=ArmCommandInterface::CommandResult;
  MotorInterface m;ArmCommandInterface parser(m);
  assert(parser.HandleJsonCommand("{bad")==R::INVALID_JSON);

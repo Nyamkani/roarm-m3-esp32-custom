@@ -1060,3 +1060,73 @@ T233 WRITE, 자동 Servo OFF/Recovery는 추가하지 않았습니다.
 DISARMED/ARMED/ERROR, ID12/13 전송 및 표시, ERROR 상세 조회 우선순위,
 HOME/PARK/T211 실패 차단, T232 재개와 기존 제어 우선순위를 검증합니다.
 실제 ESP32 통신/모터 동작은 NOT TESTED입니다.
+
+
+### General POSITION MOVE 탭 (T102 / T240 / T241)
+
+같은 POSITION MOVE Worktree의 `Position Move` 탭에서 사용합니다. 기존
+Manual Control / HOME / PARK / Servo OFF와 분리된 승인 경로이며 SerialWorker는
+하나만 사용합니다. 실제 펌웨어의 MOVE/STOP 출력 게이트는 OFF이므로 실행 버튼이
+차단되는 것이 정상입니다. initialization/calibration 또는 출력 게이트를 GUI에서
+변경하거나 우회하지 않습니다.
+
+1. 연결 후 **Refresh Speed / Reconcile**로 T211 → T240 → T241을 조회합니다.
+   연결 직후 자동 명령은 없습니다. 속도 표시에는 실제 T240 응답만 사용합니다.
+2. Base / Shoulder / Elbow / Wrist / Roll / Hand 목표를 **degree**로 입력합니다.
+   승인된 T102만 radian으로 변환해 전송합니다. 일반 범위는 Base/Roll ±180°,
+   Shoulder/Wrist ±90°, Elbow 0..180°, Hand 61.5234375..298.4765625°입니다.
+   C++ float32 경계와 raw 표현 가능 범위도 검사하므로 일부 정확한 끝점은 거부될 수
+   있습니다. MOVE raw 범위는 ID11/16 0..4095, ID12/13/15 1023..3071,
+   ID14 1024..3071, ID17 700..3396입니다. 자동 클리핑/보정하지 않습니다.
+3. 현재값 불러오기는 정상 T221 및 엄격한 JointMapper를 사용합니다. 수신 경과와
+   oldest_age_us를 합한 age가 500ms를 넘으면 거부합니다. 진단용 범위 경고 자세는
+   MOVE 목표로 자동 승인되지 않습니다. 목표 입력과 현재 피드백 표시는 별개입니다.
+4. Set Speed는 DISARMED + fresh T211에서만 허용합니다. 10..300 정수 counts/s,
+   RAM 전용이며 재부팅하면 펌웨어 기본값으로 돌아갑니다. ARMED에서는 조회만 가능합니다.
+5. MOVE/Retarget은 ARMED, POSITION, move_allowed, initialization_complete,
+   calibration_valid, 실제 T240 출력 게이트를 확인합니다. STOP은 RUNNING과
+   T240/T241 두 출력 게이트를 요구합니다. 모든 전용 쓰기는 승인 전후 새
+   T211/T240/T241 조회, 기본 No 승인, 송신 직전 1초 유효기간 검사를 거칩니다.
+   표시/버튼 캐시의 2초 freshness와 송신 승인 유효기간은 다릅니다.
+
+실제 JSON:
+```
+{"T":102,"base":0.0,"shoulder":0.0,"elbow":1.5707963267948966,"wrist":0.0,"roll":0.0,"hand":1.5707963267948966}
+{"T":240}
+{"T":240,"max_speed":100}
+{"T":241}
+{"T":241,"cmd":1}
+```
+
+일반 JSON 입력창은 계속 읽기 전용입니다. T240/T241 query만 허용하며 T102,
+T240 설정, T241 cmd는 전용 typed authorization 경로에서만 송신합니다. T102는
+T 없는 정확한 ACK, T240/T241은 T 및 QUERY/CONFIGURED/ACCEPTED 상태를 검증합니다.
+잘못된/지연 ACK, Timeout, 연결 해제에서 재전송하지 않습니다. STOP도 진행 중인
+UART 요청 응답을 기다리며 중간 취소나 두 번째 포트로 우회하지 않습니다.
+
+전용 사전검사/승인/ACK가 자동 조회·T233/T232보다 우선합니다. 실행 중에는
+T211/T240/T241/T221을 하나씩 약 300ms 최소 간격으로 순환 조회합니다. 신규 자동
+조회는 쌓지 않습니다. 기존 Manual Control 작업과 상호 배제하고, MOVE 송신 시
+이전 Parking 확인 이력을 소비합니다. 일반 제어 탭은 MOVE 종료 및 상태 확인 후
+다시 사용할 수 있습니다. 실행 중 STOP은 Position Move 탭의 별도 버튼입니다.
+
+ACK는 완료가 아닙니다. RUNNING → STOP_REQUESTED → STOPPING → SETTLING →
+STOPPED_HOLD를 표시하며 정상 MOVE 완료는 SETTLED입니다. **STOPPED_HOLD는
+Torque OFF가 아니고 소프트웨어 STOP은 하드웨어 E-Stop이 아닙니다.** 자동 T0,
+Servo OFF, PARK, Recovery를 호출하지 않습니다. T102는 일회성이며 주기 재송신하지
+않습니다. 진행 중 Retarget은 이전 ACK 확인과 새로운 승인/재조회 후 한 번 전송합니다.
+
+UNKNOWN은 재연결만으로 지우지 않습니다. 별도의 Refresh/Reconcile로 실제 펌웨어를
+조회해야 하며 firmware UNKNOWN은 계속 잠급니다. 통신이 끊겨도 이전 목표가
+실행 중일 수 있습니다. 부팅 로그를 받으면 캐시를 폐기하고 재동기화를 요구합니다.
+펌웨어에 request/session ID가 없으므로 완전한 명령 상관관계 보장은 불가능합니다.
+ACK 뒤 진행 증거 없이 곧바로 과거 SETTLED가 보이면 UNKNOWN으로 처리합니다.
+동일 목표 재요청 및 빠른 완료에서는 이 보수적 정책으로 UNKNOWN이 될 수 있습니다.
+
+검증은 실제 포트 없이 단위 테스트와 QThread/Fake Serial 및 Qt Offscreen으로 수행합니다:
+```bash
+QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v
+QT_QPA_PLATFORM=offscreen python tests/position_move_gui_smoke.py
+```
+실제 ESP32/USB UART, KCF 연동, 모터 이동·감속·토크 안전성: **NOT TESTED**.
+기존 미커밋 감속 STOP 펌웨어 수정은 보존하며 이번 GUI 작업에서 변경하지 않습니다.

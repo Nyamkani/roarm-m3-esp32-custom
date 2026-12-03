@@ -9,7 +9,7 @@
 | T | Example | Function | Conditions / caveats |
 |---|---|---|---|
 | 0 | `{"T":0}` | Async no-park OFF request | Not a hardware E-stop; physical torque release is state-dependent |
-| 241 | `{"T":241,"cmd":1}` / `{"T":241}` | Ordinary MOVE HOLD-stop request / query | Independent output gate OFF; ACK is not stop completion; see POSITION_MOVE_DEVELOPMENT.md |
+| 241 | `{"T":241,"cmd":1}` / `{"T":241}` | Ordinary MOVE deceleration STOP request / query | Independent output gate OFF; ACK is not stop completion; see POSITION_MOVE_DEVELOPMENT.md |
 | 102 | `{"T":102,"base":0,"shoulder":0,"elbow":1.7,"wrist":0,"roll":0,"hand":3.14}` | Joint target (rad) | Dedicated bounded software path; physical output gate OFF by default; initialization/calibration still required |
 | 1041 | `{"T":1041,"x":0,"y":0,"z":0,"t":0,"r":0,"g":0}` | Cartesian target (mm/rad) | Rejected in current POSITION build |
 | 105 | `{"T":105}` | FK pose feedback | Requires valid mapping/feedback; minimal custom JSON |

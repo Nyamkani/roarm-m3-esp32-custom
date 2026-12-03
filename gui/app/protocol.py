@@ -4,6 +4,7 @@ import json
 from typing import Any
 from app.tracking import validate_tracking
 from app.register_diagnostics import validate_registers
+from app.position_move import validate_position_response
 
 COMMANDS = {
     211: "Motor 상태", 219: "Initialization 상태", 220: "Calibration 정보",
@@ -46,7 +47,7 @@ def encode_command(text: str, *, register_access: bool = False) -> tuple[int, by
     if not isinstance(data, dict) or 'T' not in data:
         raise ValueError('허용 형식: {"T":211}; 추가 필드/배열/복수 명령 금지')
     command = data["T"]
-    if type(command) is not int or command not in (*COMMANDS, 233):
+    if type(command) is not int or command not in (*COMMANDS, 233, 240, 241):
         raise ValueError("읽기 전용 T211/219/220/221/222/229/230/232만 허용합니다")
     if command == 233:
         if not register_access:
@@ -152,8 +153,10 @@ def home_phase(code: int, stage: int) -> str:
 
 def validate_response(data: dict[str, Any]) -> dict[str, Any]:
     command = data.get("T")
-    if type(command) is not int or command not in (*COMMANDS, 233):
+    if type(command) is not int or command not in (*COMMANDS, 233, 240, 241):
         raise ValueError("Unknown/missing response T")
+    if command in (240,241):
+        return validate_position_response(data)
     if command == 233:
         return validate_registers(data)
     if command == 232:
@@ -205,7 +208,7 @@ class RequestGate:
     def begin(self, command: int, now: float) -> None:
         if not self.connected or self.pending is not None:
             raise ValueError("Disconnected or request already pending")
-        if command not in (*COMMANDS, 233):
+        if command not in (*COMMANDS, 233, 240, 241):
             raise ValueError("Command blocked")
         self.pending, self.started = command, now
 
@@ -227,7 +230,7 @@ class RequestGate:
         return f"조회 응답 수신 ({latency:.0f} ms); 동작 완료 판정 아님"
 
     def begin_action(self, command: int, now: float) -> None:
-        if not self.connected or self.pending is not None or command not in (210, 215, 217, 231):
+        if not self.connected or self.pending is not None or command not in (102, 210, 215, 217, 231):
             raise ValueError("Action blocked or request already pending")
         self.pending, self.started = command, now
 

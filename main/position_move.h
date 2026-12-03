@@ -29,7 +29,7 @@ inline bool ValidGoals(const Goals& g) {
     for(unsigned i=0;i<7;++i) if(g[i]<low[i] || g[i]>high[i]) return false;
     return true;
 }
-enum class Status : uint8_t { IDLE, ACCEPTED, RUNNING, SETTLED, REJECTED, INTERRUPTED, UNKNOWN, STOP_REQUESTED, STOPPING, STOPPED_HOLD };
+enum class Status : uint8_t { IDLE, ACCEPTED, RUNNING, SETTLED, REJECTED, INTERRUPTED, UNKNOWN, STOP_REQUESTED, STOPPING, STOPPED_HOLD, SETTLING };
 inline const char* Name(Status s) {
     switch(s) {
     case Status::IDLE: return "IDLE";
@@ -40,6 +40,7 @@ inline const char* Name(Status s) {
     case Status::INTERRUPTED: return "INTERRUPTED";
     case Status::STOP_REQUESTED: return "STOP_REQUESTED";
     case Status::STOPPING: return "STOPPING";
+    case Status::SETTLING: return "SETTLING";
     case Status::STOPPED_HOLD: return "STOPPED_HOLD";
     default: return "UNKNOWN";
     }
@@ -80,15 +81,27 @@ public:
         if(!valid_ || now<last_us_) return false;
         // Elapsed-time rate limit with fractional accumulation; delayed updates
         // consume at most MAX_INCREMENT counts, with excess time discarded.
-        const auto elapsed=std::min<int64_t>(now-last_us_,1000000);
+        const auto actual_elapsed=now-last_us_;
+        const auto previous_progress=progress_;
+        const auto elapsed=std::min<int64_t>(actual_elapsed,1000000);
         last_us_=now;
         progress_=std::min(int64_t(distance_)*1000000,progress_+std::min<int64_t>(speed_*elapsed,MAX_INCREMENT*1000000LL));
+        if(actual_elapsed>0) {
+            command_rate_=double(progress_-previous_progress)/double(actual_elapsed);
+            rate_known_=true;
+        }
         if(distance_==0) {current_=goal_;return true;}
         // Opposed signed truncation with a shared fraction keeps a retarget
         // pair within its initial +/-1 count envelope and exact at the endpoint.
         // Do not derive one axis by mirroring the other: that would jump at Begin.
         for(unsigned i=0;i<7;++i)
             current_[i]=start_[i]+int64_t(goal_[i]-start_[i])*progress_/(int64_t(distance_)*1000000);
+        return true;
+    }
+    bool StopVelocity(Goals& direction,int& distance,double& rate) const {
+        if(!valid_ || !rate_known_) return false;
+        for(unsigned i=0;i<7;++i) direction[i]=goal_[i]-start_[i];
+        distance=distance_;rate=command_rate_;
         return true;
     }
     int64_t DurationBudgetUs() const { return (int64_t(distance_)*1000000+speed_-1)/speed_ + 5000000; }
@@ -99,5 +112,7 @@ private:
     int distance_=0,speed_=SPEED_DEFAULT;
     int64_t last_us_=0,progress_=0;
     bool valid_=false;
+    bool rate_known_=false;
+    double command_rate_=0;
 };
 }

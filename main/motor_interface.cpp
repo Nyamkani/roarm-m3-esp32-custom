@@ -203,7 +203,7 @@ void MotorInterface::AbortPositionMove(const char* reason)
     const auto status=move_status_.load();
     if (!move_active_ && status!=position_move::Status::ACCEPTED &&
         status!=position_move::Status::STOP_REQUESTED && status!=position_move::Status::STOPPING &&
-        status!=position_move::Status::STOPPED_HOLD) return;
+        status!=position_move::Status::STOPPED_HOLD && status!=position_move::Status::SETTLING) return;
     move_reason_.store(reason);
     move_status_.store(position_move::Status::UNKNOWN);
     move_request_status_.store(position_move::Status::UNKNOWN);
@@ -216,7 +216,7 @@ bool MotorInterface::RequestPositionMove(const JointAngles& target)
 {
     const auto epoch = move_epoch_.load();
     auto admission=move_status_.load();
-    if (admission==position_move::Status::STOP_REQUESTED || admission==position_move::Status::STOPPING ||
+    if (admission==position_move::Status::STOP_REQUESTED || admission==position_move::Status::STOPPING || admission==position_move::Status::SETTLING ||
         admission==position_move::Status::UNKNOWN) return false;
     const auto hold_status=hold_test_status_.load();
     if (hold_status==HoldTestStatus::PENDING || hold_status==HoldTestStatus::CAPTURED ||
@@ -259,15 +259,17 @@ bool MotorInterface::ProcessPositionMove(int64_t now_us)
             const auto& fb=cycle_feedback_.motors[i];
             actual.counts[i]=fb.position;
             safe &= fb.valid && fb.timestamp_us<=now_us && now_us-fb.timestamp_us<=FEEDBACK_TIMEOUT_US &&
-                std::abs(int(fb.velocity))<=position_settlement::SETTLE_VELOCITY_LIMIT &&
-                std::abs(int(fb.position)-hold_command_.motors[i].target_position)<=position_move::MAX_INCREMENT;
+                std::abs(int(fb.position)-hold_command_.motors[i].target_position)<=position_move::TRACKING_LIMIT;
         }
         JointAngles measured{};
         safe &= position_move::ValidGoals(actual.counts) &&
-            JointMapper::ToJointAngles(actual,measured,position_move::START_COUPLING_LIMIT);
+            JointMapper::ToJointAngles(actual,measured,position_move::FEEDBACK_COUPLING_LIMIT);
         if (!safe) { AbortPositionMove("STOP_HOLD_UNSAFE"); EnterError(); return false; }
-        for(size_t i=0;i<MOTOR_COUNT;++i)
-            hold_command_.motors[i].target_position=actual.counts[i];
+        position_move::Goals commanded{};
+        for(size_t i=0;i<MOTOR_COUNT;++i) commanded[i]=hold_command_.motors[i].target_position;
+        if (!move_stop_.Begin(move_trajectory_,commanded,now_us)) {
+            AbortPositionMove(move_stop_.Error()); EnterError(); return false;
+        }
         move_stop_goal_=hold_command_;
         move_deadline_us_=now_us+5000000;
         ResetPositionSettlement();
@@ -275,7 +277,7 @@ bool MotorInterface::ProcessPositionMove(int64_t now_us)
         move_status_.store(position_move::Status::STOPPING);
         return true;
     }
-    if (status==position_move::Status::STOPPING) {
+    if (status==position_move::Status::STOPPING || status==position_move::Status::SETTLING) {
         if (!ValidateFeedback(cycle_feedback_,now_us) || now_us>move_deadline_us_) {
             AbortPositionMove("STOP_FEEDBACK_OR_TIMEOUT"); EnterError(); return false;
         }
@@ -291,7 +293,19 @@ bool MotorInterface::ProcessPositionMove(int64_t now_us)
             !JointMapper::ToJointAngles(actual,measured,position_move::FEEDBACK_COUPLING_LIMIT)) {
             AbortPositionMove("STOP_FEEDBACK_ERROR"); EnterError(); return false;
         }
-        return true; // Frozen HOLD; never advance the interrupted limiter.
+        if(status==position_move::Status::STOPPING) {
+            if(!move_stop_.Advance(now_us)) {
+                AbortPositionMove(move_stop_.Error()); EnterError(); return false;
+            }
+            for(size_t i=0;i<MOTOR_COUNT;++i)
+                hold_command_.motors[i].target_position=move_stop_.Current()[i];
+            move_stop_goal_=hold_command_;
+            if(move_stop_.Finished()) {
+                ResetPositionSettlement();
+                move_status_.store(position_move::Status::SETTLING);
+            }
+        }
+        return true; // SETTLING freezes the final deceleration goal.
     }
     SharedSnapshotFrame<position_move::Request> request{};
     if (!move_request_.Read(request) || request.data.epoch != move_epoch_.load()) return true;
@@ -848,7 +862,9 @@ void MotorInterface::ChangeState(MotorInterfaceState next)
     // A transition invalidates old MOVE mailboxes, including re-ARM.
     if (move_active_ || move_status_.load() == position_move::Status::ACCEPTED ||
         move_status_.load() == position_move::Status::STOP_REQUESTED ||
-        move_status_.load() == position_move::Status::STOPPING)
+        move_status_.load() == position_move::Status::STOPPING ||
+        move_status_.load() == position_move::Status::SETTLING ||
+        move_status_.load() == position_move::Status::STOPPED_HOLD)
         move_status_.store(next == MotorInterfaceState::ERROR ?
             position_move::Status::UNKNOWN : position_move::Status::INTERRUPTED);
     move_active_ = false;
@@ -3143,7 +3159,7 @@ void MotorInterface::CommComplete()
     }
     if (state_ == MotorInterfaceState::ARMED && move_active_) {
         auto expected=move_status_.load();
-        const bool stopping=expected==position_move::Status::STOPPING;
+        const bool stopping=expected==position_move::Status::SETTLING;
         MotorCommandFrame goals=move_stop_goal_;
         if (!stopping) for(size_t i=0;i<MOTOR_COUNT;++i)
             goals.motors[i].target_position=move_trajectory_.Goal()[i];

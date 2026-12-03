@@ -3,6 +3,7 @@
 #include "position_settlement.h"
 #include "park_shoulder_path.h"
 #include "position_move.h"
+#include "position_stop.h"
 
 #include <cstddef>
 #include <atomic>
@@ -287,7 +288,8 @@ public:
     bool IsPositionMoveBusy() const {
         const auto status=move_status_.load();
         return status==position_move::Status::ACCEPTED || status==position_move::Status::RUNNING ||
-            status==position_move::Status::STOP_REQUESTED || status==position_move::Status::STOPPING;
+            status==position_move::Status::STOP_REQUESTED || status==position_move::Status::STOPPING ||
+            status==position_move::Status::SETTLING;
     }
     bool SetPositionMoveSpeed(int speed);
     position_move::Status GetPositionMoveRequestStatus() const { return move_request_status_.load(); }
@@ -492,6 +494,7 @@ private:
     bool ProcessPositionMove(int64_t now_us);
     void AbortPositionMove(const char* reason);
     MotorCommandFrame move_stop_goal_{};
+    position_move::DecelerationLimiter move_stop_;
 
     enum class ParkPhase : uint8_t { PREPARE, MOVE };
     ParkPhase park_phase_ = ParkPhase::PREPARE;

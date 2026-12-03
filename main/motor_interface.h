@@ -22,7 +22,9 @@
 #include "st3215_register_diagnostics.h"
 #include "pid.h"
 #include "joint_mapper.h"
-#include "calibration_data.h"
+#include "calibration_store.h"
+#include "application_readiness.h"
+#include <cstring>
 #include "home_safety_config.h"
 #include "position_tracking.h"
 
@@ -265,17 +267,14 @@ public:
     bool IsBootTorqueScanVerified() const { return boot_scan_verified_.load(); }
     uint8_t GetBootTorqueOnMask() const { return boot_torque_on_mask_public_.load(); }
     uint8_t GetBootModeMismatchMask() const { return boot_mode_mismatch_mask_public_.load(); }
-    // Initialization completion is intentionally false until a future
-    // independently validated calibration/initialization coordinator exists.
-    // This is NOT inferred from an ARM, PARK, or HOME operation result.
+    // Current-boot successful INIT scan; independent of HOME/calibration.
     bool IsInitializationComplete() const { return initialization_complete_.load(); }
     // Until a mechanical reference/offset has actually been verified,
     // this stays false. Neither HOME nor PARK is calibration.
     bool IsCalibrationValid() const { return calibration_valid_.load(); }
     uint32_t GetCalibrationSchemaVersion() const { return arm_calibration::kSchemaVersion; }
     bool HasVerifiedCalibrationRecord() const {
-        return calibration_data_.mechanical_reference_verified &&
-               arm_calibration::IsStructurallyValid(calibration_data_);
+        return calibration_snapshot_.record_verified;
     }
     bool IsHomeDeveloperMode() const { return MOTOR_HOME_DEVELOPMENT_MODE != 0; }
     bool AreHomeLimitsVerified() const { return home_safety::AllLimitsVerified(); }
@@ -296,10 +295,10 @@ public:
     const char* GetPositionMoveReason() const { return move_reason_.load(); }
     int GetPositionMoveSpeed() const { return move_speed_.load(); }
     position_move::Status GetPositionMoveStatus() const { return move_status_.load(); }
-    bool CanExecuteMove() const {
-        return GetState() == MotorInterfaceState::ARMED &&
-               IsInitializationComplete() && IsCalibrationValid();
-    }
+    const arm_calibration::Snapshot& GetCalibrationSnapshot() const { return calibration_snapshot_; }
+    const char* GetApplicationReadyReason() const;
+    bool IsApplicationReady() const { return std::strcmp(GetApplicationReadyReason(), "READY")==0; }
+    bool CanExecuteMove() const { return IsApplicationReady(); }
     // Historical readback of the last confirmed ID13 torque state during HOME.
     // Not a real-time torque sensor; UNKNOWN if no confirmation exists.
     enum class HomeId13Verified : uint8_t { UNKNOWN, OFF, ON };
@@ -398,11 +397,12 @@ private:
     MotorInterfaceState state_ =
         MotorInterfaceState::INIT;
     std::atomic<MotorInterfaceState> state_public_{MotorInterfaceState::INIT};
-    // Fail-closed across reboot. Do not set true until calibration exists.
+    // Initialization and current arm-session HOME evidence fail closed on reboot.
     std::atomic<bool> initialization_complete_{false};
     std::atomic<bool> calibration_valid_{false};
-    // No trusted calibration input path or persistence yet. Starts empty.
-    const arm_calibration::CalibrationData calibration_data_{};
+    arm_calibration::Snapshot calibration_snapshot_{}; // immutable once tasks start
+    std::atomic<bool> session_full_home_{false};
+    std::atomic<uint32_t> application_feedback_ms_{0}; // oldest ms + 1, 0 = invalid
     enum class ServoRequest : uint8_t {
         NONE, ON, OFF, PARK, HOME, HOME_HOLD_ABORT,
         HOLD_TEST, FAULT_HOLD_TEST, FAULT_HOLD_RESUME,

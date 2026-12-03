@@ -48,11 +48,11 @@ def main():
                 raise RuntimeError(
                     f"expected {args.expect_state}, got {status.get('state')}"
                 )
-            if status.get("initialization_complete") is not False:
-                raise RuntimeError("initialization_complete must be false until calibration exists")
+            if type(status.get("initialization_complete")) is not bool:
+                raise RuntimeError("initialization_complete must be a boolean current-boot result")
             if status.get("move_allowed") is not False:
                 raise RuntimeError("MOVE must be blocked before valid initialization")
-            print("PASS: initialization incomplete; MOVE interlock closed (diagnostic only)")
+            print("PASS: INIT result observed; MOVE interlock closed (diagnostic only)")
             return 0
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)

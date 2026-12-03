@@ -1130,3 +1130,23 @@ QT_QPA_PLATFORM=offscreen python tests/position_move_gui_smoke.py
 ```
 실제 ESP32/USB UART, KCF 연동, 모터 이동·감속·토크 안전성: **NOT TESTED**.
 기존 미커밋 감속 STOP 펌웨어 수정은 보존하며 이번 GUI 작업에서 변경하지 않습니다.
+
+
+## Initialization / Calibration / Application READY
+
+T211의 `application_ready=true`가 최신 응답에서 확인되어야 Position Move를
+허용합니다. 초기화, Calibration, 현재 Servo ON 세션의 FULL HOME, 정상 피드백이
+모두 필요합니다. 기존 출력 게이트/승인 전후 재검사도 그대로 적용합니다.
+READY는 HOME 위치에 계속 있어야 한다는 뜻이 아니며 MOVE/STOPPED_HOLD에서는
+유지할 수 있습니다. BASE_ONLY는 READY를 부여하지 않습니다.
+
+Status와 Position Move는 READY/NOT_READY 원인을 표시합니다. Manual Control의
+Servo ON/PARK/HOME/OFF 조건과는 별개입니다. T219로 INIT 완료를, T220으로 저장
+기록 존재·구조 검증·기계적 검증·유효성을 각각 확인합니다. NVS 기록 존재만으로
+보정 완료가 아닙니다. 조회 전/연결 해제 후에는 UNKNOWN입니다.
+
+Calibration 등록은 비활성이고 GUI에 등록/READY 설정 기능은 없습니다. 실제
+기계적 확인과 등록 절차는 미구현입니다. 이전 펌웨어가 READY 필드를 보내지
+않으면 MOVE는 차단됩니다. 상세 저장 형식과 정책은
+[Application Readiness](../docs/APPLICATION_READINESS.md)를 참조하세요.
+실제 플래시 저장·모터 구동 시험은 수행하지 않았습니다.

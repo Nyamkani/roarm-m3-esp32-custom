@@ -30,6 +30,7 @@ class PositionPanel(QWidget):
             button=QPushButton(label);button.clicked.connect(lambda checked=False,n=name:self.requested.emit(n))
             self.buttons[name]=button;layout.addWidget(button)
         self.buttons['stop'].setStyleSheet('background:#a34212;color:white;font-weight:bold;padding:8px;')
+        self.readiness=QLabel('Application NOT_READY / UNKNOWN');self.readiness.setWordWrap(True);layout.addWidget(self.readiness)
         self.current_speed=QLabel('현재 속도: 미조회');layout.addWidget(self.current_speed)
         self.speed=QSpinBox();self.speed.setRange(10,300);self.speed.setValue(100)
         self.speed.setPrefix('설정 입력: ');self.speed.setSuffix(' counts/s');layout.addWidget(self.speed)
@@ -47,6 +48,12 @@ class PositionPanel(QWidget):
         except ValueError as exc: raise ValueError('관절 입력은 degree 숫자여야 합니다') from exc
 
     def refresh(self, model: PositionController, control, now: float) -> None:
+        status=control.status if model.connected and control.fresh(now) else {}
+        self.readiness.setText(
+            f"Initialization={status.get('initialization_complete', 'UNKNOWN')} / "
+            f"Calibration={status.get('calibration_valid', 'UNKNOWN')}\n"
+            f"Application {'READY' if status.get('application_ready') is True else 'NOT_READY'}: "
+            f"{status.get('application_ready_reason', 'UNKNOWN')}")
         self.summary.setText(f'{model.state} / {model.phase} | Motor={control.status.get("state", "UNKNOWN")} | '
                              f'T211 {"FRESH" if control.fresh(now) else "STALE"}\n'
                              f'MOVE gate={model.cache.get(240, ({},0))[0].get("output_enabled", "UNKNOWN")} / '

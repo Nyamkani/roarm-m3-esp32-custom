@@ -21,7 +21,7 @@ assert 'STOP_REQUESTED' in sync and 'UNKNOWN' in sync
 
 assert s.index('if (!ValidateFeedback(cycle_feedback_, now_us))',s.index('void MotorInterface::CommProcess()')) < s.index('!ProcessPositionMove(now_us)')
 assert 'move_epoch_.fetch_add(1)' in block(s,'void MotorInterface::ChangeState(')
-assert 'initialization_complete_.store(true)' not in s
+assert 'initialization_complete_.store(boot_scan_verified_.load()' in s
 assert 'calibration_valid_.store(true)' not in s
 (d/'esp_timer.h').write_text('#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n')
 (d/'motor_interface.h').write_text(r"""
@@ -61,6 +61,8 @@ namespace tracking {enum class Reason{TX_FAILED};}
 struct MotorFeedback{};
 struct MotorInterface {
  MotorInterfaceState state_=MotorInterfaceState::ARMED;
+ std::atomic<bool> session_full_home_{false},initialization_complete_{false};
+ std::atomic<uint32_t> application_feedback_ms_{0};
  enum class HoldTestStatus{IDLE,PENDING,CAPTURED,WRITE_SENT,FEEDBACK_STABLE};
  std::atomic<HoldTestStatus> hold_test_status_{HoldTestStatus::IDLE};
  bool initialized=true,calibrated=true,fresh=true,diagnostic=false;

@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "main.cpp"
+        "calibration_store.cpp"
         "gpio_config.cpp"
         "motor_interface.cpp"
         "st3215.cpp"
@@ -21,6 +22,7 @@ idf_component_register(
         esp_driver_mcpwm
         esp_driver_rmt
         esp_adc
+        nvs_flash
         esp_timer
         freertos
 

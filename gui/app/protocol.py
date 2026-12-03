@@ -15,7 +15,7 @@ SERVO_IDS = list(range(11, 18))
 STATUS_FIELDS = (
     "state", "motion_state", "operation", "operation_status", "feedback_valid",
     "torque_off_verified", "initialization_complete", "calibration_valid",
-    "move_allowed", "home_phase",
+    "move_allowed", "home_phase", "application_ready", "application_ready_reason",
 )
 
 
@@ -155,6 +155,13 @@ def validate_response(data: dict[str, Any]) -> dict[str, Any]:
     command = data.get("T")
     if type(command) is not int or command not in (*COMMANDS, 233, 240, 241):
         raise ValueError("Unknown/missing response T")
+    # Backward-compatible read-only display; missing readiness never authorizes MOVE.
+    for key in ('application_ready', 'mechanical_reference_verified', 'mapper_compatible', 'registration_enabled'):
+        if key in data and type(data[key]) is not bool:
+            raise ValueError(f'invalid {key}')
+    for key in ('application_ready_reason', 'calibration_reason'):
+        if key in data and type(data[key]) is not str:
+            raise ValueError(f'invalid {key}')
     if command in (240,241):
         return validate_position_response(data)
     if command == 233:

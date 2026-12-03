@@ -48,9 +48,9 @@ def main():
         if args.expect_state and status.get("state") != args.expect_state:
             raise RuntimeError("wrong motor state: " + str(status.get("state")))
         for result in (status, init):
-            if result.get("initialization_complete") is not False or result.get("calibration_valid") is not False or result.get("move_allowed") is not False:
+            if type(result.get("initialization_complete")) is not bool or result.get("calibration_valid") is not False or result.get("move_allowed") is not False:
                 raise RuntimeError("readiness must remain false")
-        if init.get("initialization_status") != "NOT_INITIALIZED" or init.get("execution_enabled") is not False:
+        if init.get("initialization_status") != ("COMPLETED" if init.get("initialization_complete") else "IN_PROGRESS" if status.get("state")=="INIT" else "NOT_INITIALIZED") or init.get("execution_enabled") is not False:
             raise RuntimeError("T219 initialization execution must remain disabled")
         if (calibration.get("schema_version") != 1 or
             calibration.get("calibration_valid") is not False or

@@ -102,3 +102,15 @@ The GUI should poll at an explicitly controlled rate, correlate requests/respons
 **Remaining observations and gaps:** shaking at full extension / target arrival (unresolved cause), unquantified current/temperature/load sharing, no certified mechanical tolerance. General MOVE, persistent calibration, physical emergency stop, robust communication-loss handling and KCF integration are not complete. ERROR does not imply Torque OFF.
 
 The detailed historical protocol is [JSON_COMMUNICATION_PROTOCOL.md](JSON_COMMUNICATION_PROTOCOL.md); PARK design and physical report are [PARK_DUAL_SHOULDER.md](PARK_DUAL_SHOULDER.md). Historical README/update entries retain original stage context.
+
+
+### Application readiness update
+
+T211 adds `application_ready` / `application_ready_reason`; `move_allowed` now
+requires current-session FULL HOME plus validated INIT/calibration/feedback.
+T219 reports the current boot INIT result independently of calibration.
+T220 reads the immutable boot-loaded NVS record and reports storage, structural,
+mechanical and fixed-JointMapper compatibility independently. No calibration
+registration/write command is exposed; empty/invalid records keep MOVE blocked.
+See [APPLICATION_READINESS.md](APPLICATION_READINESS.md). Motor FSM READY and
+Application READY are different. MOVE/STOP output gates remain OFF.

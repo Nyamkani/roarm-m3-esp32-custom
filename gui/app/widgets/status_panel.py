@@ -18,6 +18,11 @@ class StatusPanel(QGroupBox):
         layout.addLayout(form)
         self.freshness = QLabel("T211: WAITING")
         layout.addWidget(self.freshness)
+        self.initialization = QLabel("Initialization: UNKNOWN")
+        self.calibration = QLabel("Calibration: 미조회")
+        self.calibration.setWordWrap(True)
+        layout.addWidget(self.initialization)
+        layout.addWidget(self.calibration)
         self.tabs = QTabWidget()
         self.details: dict[int, QPlainTextEdit] = {}
         for command in COMMANDS:
@@ -35,6 +40,8 @@ class StatusPanel(QGroupBox):
         for view in self.details.values():
             view.clear()
         self.freshness.setText("T211: UNKNOWN")
+        self.initialization.setText("Initialization: UNKNOWN")
+        self.calibration.setText("Calibration: 이전 연결 정보 무효")
 
     def update_response(self, data: dict[str, Any]) -> None:
         command = data["T"]
@@ -58,12 +65,22 @@ class StatusPanel(QGroupBox):
                 for label in self.labels.values():
                     label.setText("UNKNOWN (T211 조회 실패)")
             return
+        if command == 219:
+            self.initialization.setText('Initialization: ' + data['initialization_status'])
+        if command == 220:
+            self.calibration.setText(
+                f"Calibration: persisted={data['persisted']} / record_verified={data['record_verified']} / "
+                f"mechanical_verified={data.get('mechanical_reference_verified', 'UNKNOWN')} / "
+                f"valid={data['calibration_valid']} / {data.get('calibration_reason', 'UNKNOWN')}\n"
+                '저장 기록과 실제 기계적 보정 확인은 별도입니다. 등록 기능은 비활성입니다.')
         update = dict(data)
         if command == 229:
             update["home_phase"] = home_phase(data["home_phase_code"], data["home_stage"])
         # Primary status is always the same T211 snapshot used by Manual Control.
         # Other responses remain in their own detail tabs, never overwrite the FSM.
         if command == 211:
+            for key in ("application_ready", "application_ready_reason"):
+                update.setdefault(key, "UNKNOWN")
             for key, label in self.labels.items():
                 if key in update:
                     label.setText(f"{json.dumps(update[key], ensure_ascii=False)}  [T{command} {timestamp}]")

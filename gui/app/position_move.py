@@ -130,6 +130,8 @@ class PositionController:
             if self.execution: return 'MOVE 실행 중'
             return None if status.get('state') == 'DISARMED' else '속도 설정은 DISARMED에서만 가능'
         if status.get('state') != 'ARMED' or status.get('control_mode') != 'POSITION': return 'ARMED / POSITION 필요'
+        if status.get('application_ready') is not True:
+            return 'Application NOT_READY: ' + str(status.get('application_ready_reason', 'UNKNOWN'))
         for field in ('move_allowed','initialization_complete','calibration_valid'):
             if status.get(field) is not True: return f'{field}=false/unknown'
         if not all(self.fresh(t, now) for t in (240,241)): return '최신 T240/T241 필요'

@@ -8,6 +8,8 @@ static const char* TAG = "motor_interface";
 esp_err_t MotorInterface::Initialize(
     const board_handles_t& board)
 {
+    calibration_snapshot_ = arm_calibration::Load(); // Before ServoTask; no UART access
+    calibration_valid_.store(calibration_snapshot_.valid);
     uart_num_ = board.servo_uart;
     parameter_fsm_.SetPort(uart_num_);
 
@@ -43,6 +45,19 @@ esp_err_t MotorInterface::Initialize(
 
     ESP_LOGI(TAG, "Motor interface initialized");
     return ESP_OK;
+}
+
+const char* MotorInterface::GetApplicationReadyReason() const
+{
+    // ServoTask publishes only a conservative oldest-feedback timestamp. No
+    // additional consumer is introduced on the single-consumer TripleSnapshot.
+    const uint32_t stamp=application_feedback_ms_.load();
+    const uint32_t now=static_cast<uint32_t>(esp_timer_get_time()/1000);
+    const bool safe=stamp!=0 && uint32_t(now-(stamp-1)) < FEEDBACK_TIMEOUT_US/1000;
+    return application_readiness::Reason({IsInitializationComplete(),IsCalibrationValid(),
+        GetState()==MotorInterfaceState::ARMED,session_full_home_.load(),safe,
+        GetPositionMoveStatus()==position_move::Status::UNKNOWN,
+        servo_request_.load()!=ServoRequest::NONE});
 }
 
 void MotorInterface::RequestServoOn() { servo_request_.store(ServoRequest::ON); }
@@ -859,6 +874,11 @@ void MotorInterface::ChangeState(MotorInterfaceState next)
     if (state_ == next)
         return;
 
+    // Any non-ARMED transition revokes session readiness, including HOME start.
+    if(next != MotorInterfaceState::ARMED) session_full_home_.store(false);
+    if(next == MotorInterfaceState::INIT || next == MotorInterfaceState::ERROR ||
+       next == MotorInterfaceState::BOOT_RECOVERY) initialization_complete_.store(false);
+
     // A transition invalidates old MOVE mailboxes, including re-ARM.
     if (move_active_ || move_status_.load() == position_move::Status::ACCEPTED ||
         move_status_.load() == position_move::Status::STOP_REQUESTED ||
@@ -1260,6 +1280,8 @@ void MotorInterface::StateInit()
 
     ChangeCommState(MotorCommState::IDLE);
     current_motor_index_ = 0;
+    initialization_complete_.store(boot_scan_verified_.load() &&
+        init_torque_on_mask_ == 0 && init_mode_mismatch_mask_ == 0);
     ChangeState(MotorInterfaceState::READY);
 }
 
@@ -2142,6 +2164,8 @@ void MotorInterface::StateHoming()
                 ESP_LOGI(TAG, "HOME completed; new current pose captured for hold");
                 home_progress_snapshot_.store(11u); // COMPLETED, stage 0
                 ChangeState(MotorInterfaceState::ARMED);
+                session_full_home_.store(home_scope_active_ == HomeScope::FULL &&
+                    IsInitializationComplete() && IsCalibrationValid());
             }
             return;
         }
@@ -3101,6 +3125,17 @@ void MotorInterface::CommComplete()
     }
 #endif
 
+    // Readiness consumes a small atomic diagnostic, never the UART/snapshot reader.
+    const int64_t ready_now=esp_timer_get_time();
+    bool ready_feedback=ValidateFeedback(cycle_feedback_,ready_now);
+    position_move::Goals ready_raw{};int64_t oldest=ready_now;
+    for(size_t i=0;i<MOTOR_COUNT;++i) {
+        ready_raw[i]=cycle_feedback_.motors[i].position;
+        oldest=std::min(oldest,cycle_feedback_.motors[i].timestamp_us);
+    }
+    ready_feedback=ready_feedback && position_move::ValidGoals(ready_raw) &&
+        std::abs(int(ready_raw[1])+ready_raw[2]-4094)<=position_move::FEEDBACK_COUPLING_LIMIT;
+    application_feedback_ms_.store(ready_feedback?static_cast<uint32_t>(oldest/1000)+1:0);
     // All seven feedback responses were validated.
     feedback_snapshot_.Write(cycle_feedback_);
 #if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION
@@ -3258,6 +3293,8 @@ void MotorInterface::UpdateCommunicationError()
 
 void MotorInterface::HandleCommunicationFailure()
 {
+    session_full_home_.store(false);
+    application_feedback_ms_.store(0);
     AbortPositionMove("COMM_ERROR");
     if (state_ == MotorInterfaceState::ERROR)
         return;

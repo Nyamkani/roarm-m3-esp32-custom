@@ -10,7 +10,8 @@ from samples import T211, T221
 
 def motor(state='ARMED', **kw):
     return {**T211, 'state':state, 'initialization_complete':True,
-            'calibration_valid':True, 'move_allowed':True, **kw}
+            'calibration_valid':True, 'move_allowed':True, 'application_ready':True,
+            'application_ready_reason':'READY', **kw}
 
 
 def reply(t=240, state='IDLE', gate=True, status='QUERY', **kw):
@@ -71,7 +72,7 @@ class PositionTests(unittest.TestCase):
         self.assertFalse(self.m.execution)
 
     def test_gates_and_readiness(self):
-        for field in ('initialization_complete','calibration_valid','move_allowed'):
+        for field in ('initialization_complete','calibration_valid','move_allowed','application_ready'):
             self.feed(motor(**{field:False}),0)
             with self.assertRaises(ValueError):self.m.start('move',(0,0,90,0,0,90),self.c,.1)
         self.feed(motor(),0);self.feed(reply(gate=False),0)

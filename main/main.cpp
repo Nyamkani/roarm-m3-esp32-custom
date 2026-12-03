@@ -1,3 +1,4 @@
+#include <cstring>
 #include "gpio_config.h"
 #include "motor_interface.h"
 #include "arm_command_interface.h"
@@ -251,6 +252,8 @@ void HandleJsonLine(const char* json) {
             state == MotorInterfaceState::DISARMING ? "STOPPING" :
             (state == MotorInterfaceState::ARMED || state == MotorInterfaceState::DISARMED) ? "IDLE" : "UNAVAILABLE";
 
+        const char* ready_reason = motor_interface.GetApplicationReadyReason();
+        const bool app_ready = std::strcmp(ready_reason, "READY") == 0;
         const uint16_t home_progress = motor_interface.GetHomeProgressSnapshot();
         const uint8_t home_phase_code = static_cast<uint8_t>(home_progress & 0xffu);
         const uint8_t home_stage = static_cast<uint8_t>((home_progress >> 8) & 0xffu);
@@ -275,6 +278,7 @@ void HandleJsonLine(const char* json) {
             "\"torque_off_verified\":%s,"
             "\"initialization_complete\":%s,"
             "\"calibration_valid\":%s,"
+            "\"application_ready\":%s,\"application_ready_reason\":\"%s\","
             "\"move_allowed\":%s,"
             "\"vendor_park_enabled\":%s,"
             "\"control_mode\":\"%s\"}\n",
@@ -293,7 +297,9 @@ void HandleJsonLine(const char* json) {
             motor_interface.IsTorqueOffVerified() ? "true" : "false",
             motor_interface.IsInitializationComplete() ? "true" : "false",
             motor_interface.IsCalibrationValid() ? "true" : "false",
-            motor_interface.CanExecuteMove() ? "true" : "false",
+            app_ready ? "true" : "false",
+            ready_reason,
+            app_ready ? "true" : "false",
             MOTOR_VENDOR_SHOULDER_PARK_ENABLE ? "true" : "false",
             MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION ? "POSITION" : "PWM"
         );
@@ -320,43 +326,65 @@ void HandleJsonLine(const char* json) {
     }
 
     // T=219: read-only initialization readiness status for SBC-KCF.
-    // Phase 1 has no calibration or initialization execution; fail closed.
+    // Reports the current-boot INIT result; no execution request.
     if (cJSON_IsObject(root) &&
         cJSON_IsNumber(type) &&
         type->valuedouble == 219.0)
     {
         cJSON_Delete(root);
+        const char* ready_reason = motor_interface.GetApplicationReadyReason();
+        const bool app_ready = std::strcmp(ready_reason, "READY") == 0;
         std::printf(
-            "{\"T\":219,\"initialization_status\":\"NOT_INITIALIZED\","
+            "{\"T\":219,\"initialization_status\":\"%s\","
+            "\"application_ready\":%s,\"application_ready_reason\":\"%s\","
             "\"initialization_complete\":%s,"
             "\"calibration_valid\":%s,"
             "\"move_allowed\":%s,"
             "\"execution_enabled\":false}\n",
+            motor_interface.IsInitializationComplete() ? "COMPLETED" :
+                motor_interface.GetState()==MotorInterfaceState::INIT ? "IN_PROGRESS" : "NOT_INITIALIZED",
+            app_ready ? "true" : "false",
+            ready_reason,
             motor_interface.IsInitializationComplete() ? "true" : "false",
             motor_interface.IsCalibrationValid() ? "true" : "false",
-            motor_interface.CanExecuteMove() ? "true" : "false");
+            app_ready ? "true" : "false");
         return;
     }
 
     // T=220: read-only calibration metadata; no inferred encoder zeros.
-    // A default-constructed record is unverified. No EEPROM/NVS/motion.
+    // Immutable boot-loaded NVS snapshot. This query never accesses storage/UART1.
     if (cJSON_IsObject(root) &&
         cJSON_IsNumber(type) &&
         type->valuedouble == 220.0)
     {
         cJSON_Delete(root);
-        std::printf(
-            "{\"T\":220,\"schema_version\":%lu,"
-            "\"calibration_valid\":%s,"
-            "\"record_verified\":%s,"
-            "\"persisted\":false,"
-            "\"zero_raw\":[null,null,null,null,null,null,null],"
-            "\"direction\":[null,null,null,null,null,null,null],"
-            "\"raw_limits\":[null,null,null,null,null,null,null],"
-            "\"shoulder_pair_sum_raw\":null}\n",
-            static_cast<unsigned long>(motor_interface.GetCalibrationSchemaVersion()),
-            motor_interface.IsCalibrationValid() ? "true" : "false",
-            motor_interface.HasVerifiedCalibrationRecord() ? "true" : "false");
+        const auto& cal = motor_interface.GetCalibrationSnapshot();
+        const auto boolean=[](bool b){return b?"true":"false";};
+        std::printf("{\"T\":220,\"schema_version\":%lu,\"calibration_valid\":%s,"
+            "\"record_verified\":%s,\"persisted\":%s,\"mechanical_reference_verified\":%s,"
+            "\"mapper_compatible\":%s,\"calibration_reason\":\"%s\",\"generation\":%lu,"
+            "\"registration_enabled\":false,\"zero_raw\":[",
+            static_cast<unsigned long>(arm_calibration::kSchemaVersion),boolean(cal.valid),
+            boolean(cal.record_verified),boolean(cal.persisted),boolean(cal.data.mechanical_reference_verified),
+            boolean(cal.mapper_compatible),cal.reason,static_cast<unsigned long>(cal.generation));
+        for(size_t i=0;i<7;++i) {
+            if(i)std::printf(",");
+            if(cal.record_verified)std::printf("%d",cal.data.servos[i].zero_raw);else std::printf("null");
+        }
+        std::printf("],\"direction\":[");
+        for(size_t i=0;i<7;++i) {
+            if(i)std::printf(",");
+            if(cal.record_verified)std::printf("%d",cal.data.servos[i].direction);else std::printf("null");
+        }
+        std::printf("],\"raw_limits\":[");
+        for(size_t i=0;i<7;++i) {
+            if(i)std::printf(",");
+            if(cal.record_verified)std::printf("[%d,%d]",cal.data.servos[i].minimum_raw,cal.data.servos[i].maximum_raw);
+            else std::printf("null");
+        }
+        std::printf("],\"shoulder_pair_sum_raw\":");
+        if(cal.record_verified)std::printf("%ld",static_cast<long>(cal.data.shoulder_pair_sum_raw));else std::printf("null");
+        std::printf("}\n");
         return;
     }
 

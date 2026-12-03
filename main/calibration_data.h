@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-// Calibration DATA MODEL ONLY: no motor commands, NVS, EEPROM or
+// Calibration data model: no motor commands, EEPROM or
 // automatic offset application. A structurally valid record is NOT
 // evidence that its mechanical reference is physically verified.
 namespace arm_calibration {
@@ -36,8 +36,7 @@ inline bool IsStructurallyValid(const CalibrationData& data) {
             (servo.direction != 1 && servo.direction != -1) ||
             servo.minimum_raw < 0 || servo.maximum_raw > 4095 ||
             servo.minimum_raw >= servo.maximum_raw ||
-            servo.zero_raw < servo.minimum_raw ||
-            servo.zero_raw > servo.maximum_raw)
+            servo.zero_raw < 0 || servo.zero_raw > 4095)
             return false;
     }
     if (data.shoulder_pair_sum_raw < 0 || data.shoulder_pair_sum_raw > 8190)

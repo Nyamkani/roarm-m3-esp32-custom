@@ -83,6 +83,7 @@ class SerialWorker(QThread):
         port = None
         decoder = LineDecoder()
         awaiting_action = False
+        raw_pending = False
         position_pending: PositionRequest | None = None
         requested_sequence = 0
         requested_type = 'detailed'
@@ -112,8 +113,9 @@ class SerialWorker(QThread):
                                 if type(text) is ApprovedAction or text.kind in ("move", "speed", "stop"):
                                     used_actions.add(text)
                             else:
-                                command, wire = encode_command(text, register_access=True)
+                                command, wire = encode_command(text, register_access=True, allow_write=True)
                                 query = json.loads(wire)
+                                raw_pending = not (command in (211,219,220,221,222,229,230,232) and set(query).issubset({'T','seq','run','record_type'})) and not (command == 233 and 'id' not in query) and not (command in (240,241) and len(query) == 1)
                                 requested_sequence = query.get('seq', 0)
                                 requested_type = query.get('record_type', 'detailed')
                                 requested_run = query.get('run', 0)
@@ -128,6 +130,8 @@ class SerialWorker(QThread):
                             awaiting_action = type(text) is ApprovedAction or (position_pending is not None and command == 102)
                             if awaiting_action:
                                 self.gate.begin_action(command, time.monotonic())
+                            elif raw_pending:
+                                self.gate.begin_raw(command, time.monotonic())
                             else:
                                 self.gate.begin(command, time.monotonic())
                             if self.stopping.is_set():
@@ -161,6 +165,18 @@ class SerialWorker(QThread):
                             self.action_ack.emit(data)
                         self.result.emit("Action ACK 수신 — 실제 완료 아님")
                         self.idle.emit()
+                        continue
+                    if raw_pending:
+                        expected = self.gate.pending
+                        if data.get('T') == expected or ('T' not in data and type(data.get('ok')) is bool):
+                            raw_pending = False
+                            self.gate.pending = None
+                            self.result.emit(f"T{expected} RAW ACK: {data} — 실제 동작 완료 아님")
+                            # A raw write may alter FSM or a moving goal. The next
+                            # operator refresh must rebuild state from real telemetry.
+                            self.idle.emit()
+                            continue
+                        # Unrelated valid messages are still logged, never used as ACK.
                         continue
                     if data.get("status") == "accepted" or data.get("T") in (210, 215, 217, 231):
                         raise ValueError("Unexpected/late action ACK; 연결 종료")

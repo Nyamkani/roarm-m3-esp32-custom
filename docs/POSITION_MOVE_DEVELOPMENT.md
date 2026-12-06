@@ -1,5 +1,17 @@
 # POSITION MOVE development (physical output disabled)
 
+
+## Current v0.2.4 behavior and physical tests (2026-12-06)
+
+**Current committed development defaults:** calibration bypass = 1; T102 physical MOVE output = 1; T241 STOP output = 1. These settings are experimental, not production-safe or evidence of mechanical calibration. Later sections are historical design/test records, including older statements of default OFF and hardware NOT TESTED.
+
+- T102 uses an absolute **six-angle radian** target, with current JointMapper and firmware raw limits; T1041 Cartesian MOVE remains rejected. T240 configures 10–300 counts/s in DISARMED only, RAM-only.
+- Measured first-MOVE Shoulder hold correction admits a canonical goal within **±2 counts per Shoulder servo**, subject to existing coupling, feedback, stationary, tracking and 5-count increment tests. Other start paths retain opposed direction/minimum travel constraints. Stale absolute Shoulder goals may be rejected by INVALID_START_OR_PATH.
+- T241 is a bounded software deceleration HOLD request, **not E-stop**. STOPPED_HOLD retains torque. New T102 targets can resume motion; replay of the exact stopped target may return INTERRUPTED_TARGET. A residual commanded coupling error >1 count may temporarily reject retargets without interrupting an already authorized MOVE.
+- **Physical observations:** supervised PARK/FULL HOME; T102 Base movement; T241 STOP_REQUESTED then STOPPED_HOLD mid-motion; new T102 reached SETTLED. Encoder ID11 2044 → 1970 → 1953. Speed 10 counts/s. Mechanical calibration, high-speed deceleration, collision clearance and longer-term endurance were **not verified**. Host regressions and ESP-IDF 6.1 build PASS were reported by the developer; no independent GitHub Actions run was found.
+
+See [PARK reentry and timeout diagnostics](PARK_REENTRY_DIAGNOSTICS.md) and [Application READY](APPLICATION_READINESS.md).
+
 ## Worktree baseline
 
 - Original: `/home/kssvm/workspace/esp/workspace/roarm-m3-esp32-custom`, branch `feature/homing-fsm-gated`, SHA `6116ea932ead57837d00c5080d1b10a69ff0566c`.

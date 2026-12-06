@@ -18,7 +18,18 @@ The following clips preserve the **full recorded sequence**, not just selected h
 
 ![RoArm-M3 v0.2.3 test GUI demonstration](docs/media/roarm_m3_screen_demo.gif)
 
-The test GUI displays the servo/operation state and raw-encoder-derived 3D pose; that visualization is not a mechanically calibrated IK/FK accuracy test. General POSITION MOVE remains disabled. See the [current firmware command reference](docs/CURRENT_FIRMWARE_COMMANDS.md) for actual controller behavior and limitations.
+The test GUI displays the servo/operation state and raw-encoder-derived 3D pose; that visualization is not a mechanically calibrated IK/FK accuracy test. General POSITION MOVE was disabled in this v0.2.3 demonstration; it was subsequently tested via CLI in v0.2.4. See the [current firmware command reference](docs/CURRENT_FIRMWARE_COMMANDS.md) for actual controller behavior and limitations.
+
+## Current development status — v0.2.4 (2026-12-06)
+
+**Authoritative source:** [v0.2.4 commit `c5bf014`](https://github.com/Nyamkani/roarm-m3-esp32-custom/commit/c5bf01468871156720ce172cce19bac4957d4303). See [current commands](docs/CURRENT_FIRMWARE_COMMANDS.md) and [documentation index](docs/README.md). The following v0.2.3 and earlier sections are historical snapshots and do not describe the latest flags or T102/T241 test status.
+
+- **Reported bench PASS:** supervised PARK/FULL HOME; T102 Base motion; T241 STOP while moving to `STOPPED_HOLD`; a *different* T102 target resumed motion to `SETTLED`. ID11 feedback was 2044 → 1970 → 1953 counts. The test speed was 10 counts/s. This verifies neither high-speed stopping nor hardware emergency stop.
+- **Committed development defaults (ON):** `MOTOR_CALIBRATION_TEST_BYPASS=1`, `MOTOR_POSITION_MOVE_OUTPUT_ENABLE=1`, `MOTOR_POSITION_STOP_OUTPUT_ENABLE=1`. These flags do not establish mechanical calibration, safe operating limits or production readiness; the trial reported `calibration_valid=false` even while `application_ready=true`.
+- **Protocol:** T102 accepts six joint angles in radians. T240 configures 10–300 counts/s only while DISARMED. T241 performs a software deceleration/HOLD stop, **not E-stop**; STOPPED_HOLD retains torque. Replaying the exact interrupted T102 goal may be rejected; the observed resume used a different target. T1041 Cartesian execution remains unavailable.
+- **Remaining work:** full mechanical calibration/NVS registration, broader load/speed/stop validation, KCF integration, and GUI general write-command enablement. The existing GUI POSITION panel is not yet validated on hardware for the CLI-tested flow.
+
+## Historical v0.2.3 record (preserved)
 
 ## Current supervised bench status — v0.2.3 (2026-12-02)
 

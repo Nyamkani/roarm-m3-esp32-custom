@@ -6,6 +6,15 @@ ROS/ROS2, 서버, 데이터베이스를 사용하지 않습니다. 기존 펌웨
 `docs/CURRENT_FIRMWARE_COMMANDS.md`, `docs/JSON_COMMUNICATION_PROTOCOL.md`,
 `main/arm_command_interface.cpp`, `main/motor_interface.h`를 함께 확인했습니다.
 
+## v0.2.4 현재 GUI/펌웨어 상태 (2026-12-06)
+
+기준 펌웨어: [v0.2.4 `c5bf014`](https://github.com/Nyamkani/roarm-m3-esp32-custom/commit/c5bf01468871156720ce172cce19bac4957d4303). 이 아래의 오래된 개발 기록 중 MOVE/STOP 출력 OFF 및 실기 미시험 문구는 이전 빌드를 설명합니다. **현재 커밋된 개발용 기본값**은 Calibration Bypass=1, MOVE 출력=1, STOP 출력=1입니다. 정식 캘리브레이션이나 안전 인증을 뜻하지 않습니다.
+
+- UART **CLI** 실기에서 T102 MOVE → T241 STOPPED_HOLD → 서로 다른 목표의 T102 MOVE(SETTLED)가 확인되었습니다. 이 시험은 **GUI 실기 검증이 아닙니다**.
+- 현재 GUI에는 POSITION 패널의 관절 각도 입력, T240 속도 설정(조건: DISARMED), T241 감속 STOP, T221 현재 자세 불러오기 및 상태 조회가 이미 구현돼 있습니다. 다만 이 경로를 실제 장치에서 검증한 기록은 없습니다.
+- 일반 JSON 명령 입력은 현재 `app/protocol.py`에서 읽기 중심으로 제한되어 있으며, **모든 쓰기 명령이 허용된 것은 아닙니다**. 사용자 요청인 GUI 쓰기 제한 해제, 속도·STOP·새 목표 Resume 조작 개선은 **다음 개발 단계**입니다. 펌웨어 자체 허가 조건은 유지해야 합니다.
+- T241은 물리 비상정지가 아니라 소프트웨어 감속 HOLD입니다. `STOPPED_HOLD`는 Torque OFF가 아닙니다. 동일한 중단 목표의 단순 재전송은 `INTERRUPTED_TARGET`으로 거부될 수 있으므로 재개는 새 T102 목표로 수행합니다.
+
 ## 실행
 
 저장소 루트에서:

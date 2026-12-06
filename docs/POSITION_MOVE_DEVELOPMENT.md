@@ -1,4 +1,4 @@
-# POSITION MOVE development (physical output disabled)
+# POSITION MOVE development — v0.2.4 supervised bench
 
 
 ## Current v0.2.4 behavior and physical tests (2026-12-06)

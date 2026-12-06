@@ -115,6 +115,43 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(actual, command)
             self.assertEqual(wire, ('{"T":%d}\n' % command).encode())
 
+    def test_explicit_raw_write_transport(self) -> None:
+        # Strict query API is unchanged; only the operator RAW path may write.
+        for payload in (
+            {"T": 102, "base": 0.0, "shoulder": 0.0, "elbow": 1.5,
+             "wrist": 0.0, "roll": 0.0, "hand": 3.14},
+            {"T": 210, "cmd": 1},
+            {"T": 240, "max_speed": 10},
+            {"T": 241, "cmd": 1},
+            {"T": 215, "cmd": 0},
+        ):
+            text = json.dumps(payload)
+            with self.assertRaises(ValueError):
+                encode_command(text)
+            actual, wire = encode_command(text, allow_write=True)
+            self.assertEqual(actual, payload["T"])
+            self.assertEqual(json.loads(wire), payload)
+            self.assertTrue(wire.endswith(b"\\n"))
+        for invalid in ('{"T":true}', '{"T":211,"T":102}',
+                        '{"T":NaN}', '{"T":-1}', '{"T":65536}',
+                        '{"T":0}\\n{"T":210}', '[{"T":210}]'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                encode_command(invalid, allow_write=True)
+
+    def test_raw_request_exclusive_ownership(self) -> None:
+        gate = RequestGate()
+        gate.connect()
+        gate.begin_raw(102, 1)
+        with self.assertRaises(ValueError):
+            gate.begin(211, 1.1)
+        with self.assertRaises(ValueError):
+            gate.begin_raw(210, 1.1)
+        self.assertEqual(gate.pending, 102)
+        self.assertEqual(gate.disconnect(), 102)
+        self.assertFalse(gate.connected)
+        with self.assertRaises(ValueError):
+            gate.begin_raw(102, 2)
+
     def test_block_actions_and_bypasses(self) -> None:
         commands = [0, 102, 1041, 105, 210, 212, 215, 217, 218, 223, 225, 226, 228, 231]
         inputs = [json.dumps({"T": t}) for t in commands] + [

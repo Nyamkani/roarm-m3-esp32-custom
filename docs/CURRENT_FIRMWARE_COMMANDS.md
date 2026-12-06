@@ -1,16 +1,18 @@
-# RoArm-M3 — 현행 JSON 명령 참조 (v0.2.3 / 2026-12-02)
+# RoArm-M3 — 현행 JSON 명령 참조 (v0.2.4 / 2026-12-06)
 
-> Source of truth: `main/main.cpp`, `main/arm_command_interface.cpp`, `main/motor_interface.h/.cpp` on `feature/position-move` (based on v0.2.3). This is a supervised hardware-test build, **not** a safety-certified production motion controller.
+> Source of truth: `main/main.cpp`, `main/arm_command_interface.cpp`, `main/motor_interface.h/.cpp` at the v0.2.4 main commit `c5bf014`. This is a supervised hardware-test build, **not** a safety-certified production motion controller.
 >
 > UART0 console: newline-delimited JSON, currently 115200 baud depending on configuration. UART1 1 Mbps is dedicated to ST3215. JSON acknowledgment **accepted != completed**; always poll `T211` and related status. Opening a host serial port can reset the ESP32.
+
+> **v0.2.4 development build:** committed defaults are `MOTOR_CALIBRATION_TEST_BYPASS=1` (`application_readiness.h`), `MOTOR_POSITION_MOVE_OUTPUT_ENABLE=1` and `MOTOR_POSITION_STOP_OUTPUT_ENABLE=1` (`position_move.h`). These are active experimental settings, **not production-safe defaults**. The reported trial showed `calibration_valid=false`, `calibration_bypass_active=true`, `application_ready=true` after FULL HOME. Check the actual flashed build with T211/T240/T241. E-stop hardware is not established.
 
 ## 1. Command table
 
 | T | Example | Function | Conditions / caveats |
 |---|---|---|---|
 | 0 | `{"T":0}` | Async no-park OFF request | Not a hardware E-stop; physical torque release is state-dependent |
-| 241 | `{"T":241,"cmd":1}` / `{"T":241}` | Ordinary MOVE deceleration STOP request / query | Independent output gate OFF; ACK is not stop completion; see POSITION_MOVE_DEVELOPMENT.md |
-| 102 | `{"T":102,"base":0,"shoulder":0,"elbow":1.7,"wrist":0,"roll":0,"hand":3.14}` | Joint target (rad) | Dedicated bounded software path; physical output gate OFF by default; initialization/calibration still required |
+| 241 | `{"T":241,"cmd":1}` / `{"T":241}` | Ordinary MOVE deceleration STOP request / query | Committed development output gate ON; ACK is not stop completion; see POSITION_MOVE_DEVELOPMENT.md |
+| 102 | `{"T":102,"base":0,"shoulder":0,"elbow":1.7,"wrist":0,"roll":0,"hand":3.14}` | Joint target (rad) | Dedicated bounded software path; committed development gate ON; requires Application READY (test bypass may replace calibration admission) |
 | 1041 | `{"T":1041,"x":0,"y":0,"z":0,"t":0,"r":0,"g":0}` | Cartesian target (mm/rad) | Rejected in current POSITION build |
 | 105 | `{"T":105}` | FK pose feedback | Requires valid mapping/feedback; minimal custom JSON |
 | 210 | `{"T":210,"cmd":1}` | ARM / torque ON with current-position hold | `DISARMED` only; `T211 state=ARMED` confirms completion |
@@ -24,7 +26,7 @@
 | 217 | `{"T":217,"cmd":1}` | BASE_ONLY HOME | Explicit build gates + `ARMED` and preview required |
 | 217 | `{"T":217,"cmd":2}` | FULL HOME | Explicit full-home gates; must start near verified PARK pose (±40 counts for checked joints) |
 | 218 | `{"T":218,"cmd":1}` | Future initialization | **Always rejected** (placeholder) |
-| 219 | `{"T":219}` | Initialization readiness | Read-only; initialization currently not complete |
+| 219 | `{"T":219}` | Initialization readiness | Read-only; reports current initialization state |
 | 220 | `{"T":220}` | Calibration metadata | Read-only; no verified calibration record |
 | 221 | `{"T":221}` | Seven-servo raw encoder snapshot | Read-only; positions, velocities, age. Raw counts are not calibrated joint angles |
 | 222 | `{"T":222}` | HOME safety gates / historical fault diagnostic | Read-only; history not live torque verification |
@@ -42,7 +44,7 @@
 | 234 | `{"T":234}` or `{"T":234,"counts_per_second":100}` | MOVE speed/query and separate MOVE status | Compatibility alias; volatile 10–300 counts/s, default 300; setting requires DISARMED and no pending control/diagnostics; no servo register write |
 | 240 | `{"T":240}` or `{"T":240,"max_speed":300}` | General MOVE speed and request/execution diagnostics | RAM-only 10–300 counts/s, default 300; DISARMED-only setting; no servo register write |
 
-`T102` has a separately gated software path; default output gate OFF and unset initialization/calibration keep physical MOVE unavailable. `T1041` remains rejected. `T=218` initialization and physical calibration authorization are not implemented.
+`T102` uses a separately gated position path. In v0.2.4 the committed development MOVE and STOP gates are ON and Calibration Bypass is ON; INIT/ARMED/current-session FULL HOME/fresh safe feedback checks still apply. This does not establish mechanically valid calibration. `T1041` remains rejected. `T=218` initialization and physical calibration authorization are not implemented.
 
 ## 2. Supervised operation flows
 
@@ -71,13 +73,13 @@ A rescan never issues new goal, torque ON/OFF, or EEPROM writes. A busy paramete
 - IDs 11..17: Base, Shoulder drive ID12, coupled Shoulder ID13, Elbow ID14, Wrist, Roll, Gripper.
 - **Physical PARK final goals:** `[2047,1023,3071,3024,2047,2047,2047]`. Both Shoulder servos drive with Torque ON, in one SYNC_WRITE. **PARK no longer releases ID13 Torque.**
 - **PARK stages:** ID11+ID12+ID13 → ID15 → ID16 → ID17 → ID14.
-- **PARK entry:** fresh feedback, confirmed Shoulder Torque ON; `abs(ID12+ID13-4094) ≤ 12`, plus opposed travel and minimum travel requirements when initial offset is nonzero.
+- **PARK entry:** fresh stationary feedback, confirmed Shoulder Torque ON and `abs(ID12+ID13-4094) ≤ 12`. Near-target reentry is allowed when each Shoulder is within ±10 counts of goal; otherwise the original opposed direction/minimum-travel checks remain.
 - **PARK goal path:** first packet holds each servo's latest actual position; shared progress to ID12/13 goals 1023/3071, ≤5 counts change per servo per eligible 10ms goal-update interval. Other joints use the 5-count ramp.
 - **Runtime safety:** independent ±64 Shoulder coupling tolerance, ±160 servo tracking limit, physical range/freshness checks and 15s overall PARK watchdog.
 - **Stage completion:** successful final UART TX; distinct fresh feedback, final position error ±10 raw counts, velocity ±50, span ≤2 counts over 200ms. Previous ±15/10-cycle policy is historical.
 - **HOME:** original passive-ID13 Shoulder alignment preserved; supervised reference `[2043,1703,2386,2927,1549,2048,2046]` is not persistent mechanical calibration.
 - **T214 mismatch:** preview `[2047,1023,null,3071,2047,2047,2047]` is a **legacy vendor representation**, not current PARK. ID13 and ID14 differ (physical 3071 and 3024).
-- **MOVE:** T102 bounded POSITION path is implemented with its output gate OFF; initialization/calibration remain false. T1041 stays disabled. See [POSITION_MOVE_DEVELOPMENT.md](POSITION_MOVE_DEVELOPMENT.md). KCF/GUI integration is not included.
+- **MOVE:** v0.2.4 T102/T241 output gates are ON in the development build. With FULL HOME and Calibration Bypass, a supervised CLI MOVE→STOP→new T102 MOVE sequence physically passed. T1041 stays rejected; GUI has a separate POSITION panel but generic JSON writes remain restricted. KCF integration not implemented.
 
 ## 4. GUI logging / telemetry contract
 
@@ -113,10 +115,18 @@ T220 reads the immutable boot-loaded NVS record and reports storage, structural,
 mechanical and fixed-JointMapper compatibility independently. No calibration
 registration/write command is exposed; empty/invalid records keep MOVE blocked.
 See [APPLICATION_READINESS.md](APPLICATION_READINESS.md). Motor FSM READY and
-Application READY are different. MOVE/STOP output gates remain OFF.
+Application READY are different. Current development MOVE/STOP output gates are ON.
 
 
 T211/T219 additionally report `calibration_bypass_active` (boolean, default false).
 This development compile flag replaces only calibration admission, not actual
 `calibration_valid`, NVS verification, FULL HOME, or physical MOVE/STOP gates.
 See APPLICATION_READINESS.md, Development Calibration Bypass.
+
+## v0.2.4 supervised hardware results (2026-12-06)
+
+The operator observed T102 physical Base rotation, T241 stopping it mid-motion (`STOP_REQUESTED` → `STOPPED_HOLD`), and a *different* T102 target moving again to `SETTLED`. ID11 actual positions: **2044 → 1970 → 1953** counts. Max speed was set to **10 counts/s**. These observations do not prove accuracy across all joint positions, high-speed braking, calibration, load/collision safety or torque OFF. STOPPED_HOLD deliberately retains torque and is not hardware E-stop. The exact interrupted T102 target may be rejected (`INTERRUPTED_TARGET`) on replay; new-target MOVE is the tested resume method.
+
+A prior absolute-angle command using outdated Shoulder positions failed with `INVALID_START_OR_PATH`. T102 target generation must use fresh measured joint positions; a small measured Shoulder correction is allowed within ±2 counts **per servo** under the current bounded admission rules.
+
+Prior validation entries above describe historical host-only or earlier software configurations; use this section for the specific observed v0.2.4 physical sequence.

@@ -4,6 +4,12 @@ Motor `READY` is the existing boot transition. Application READY is a separate
 read-only permission for ordinary MOVE, never a new motor state or torque proof.
 No HOME/PARK targets, steps, torque sequence, UART timing or output gates change.
 
+## Current v0.2.4 development build (2026-12-06)
+
+Actual committed defaults: `MOTOR_CALIBRATION_TEST_BYPASS=1`, `MOTOR_POSITION_MOVE_OUTPUT_ENABLE=1`, `MOTOR_POSITION_STOP_OUTPUT_ENABLE=1`. Development bypass replaces **only** calibration admission; it does not mark `calibration_valid=true`, register an NVS reference, or verify mechanical calibration. Other readiness checks still apply. The operator-reported physical sequence was PARK/FULL HOME → T102 MOVE → T241 STOPPED_HOLD → different T102 MOVE to SETTLED. No safety-rated stop, power-loss calibration persistence or full-load verification is claimed.
+
+The underlying NVS format, initialization requirements and earlier test history below remain applicable, except where the historic **OFF-by-default / NOT TESTED** status is explicitly superseded by this current-build note.
+
 ## Initialization
 
 Before ServoTask starts, NVS is initialized and calibration is loaded once.
@@ -83,7 +89,7 @@ Reboot never restores session HOME evidence from NVS.
 Reasons (first failing condition): INITIALIZATION_REQUIRED, CALIBRATION_REQUIRED,
 NOT_ARMED, MOVE_UNKNOWN, CONTROL_PENDING, HOME_REQUIRED, FEEDBACK_UNSAFE, READY.
 No Calibration invalidation/register API is provided in this phase; reboot loads
-and validates the storage record again. MOVE/STOP physical output gates remain OFF.
+and validates the storage record again. MOVE/STOP physical output gates are ON in the v0.2.4 committed development build (readiness still applies).
 
 ## Protocol and GUI
 
@@ -121,7 +127,7 @@ UART loss and a supported physical emergency-stop arrangement.
 
 ## Development Calibration Bypass
 
-`main/application_readiness.h`의 `MOTOR_CALIBRATION_TEST_BYPASS` 기본값은 **0**입니다.
+`main/application_readiness.h`의 `MOTOR_CALIBRATION_TEST_BYPASS` 현재 커밋 기본값은 **1**입니다 (개발용).
 개발 빌드에서 1로 설정하면 READY의 Calibration 허가 조건과 검증된 FULL HOME
 성공 이력 저장 조건에서만 Calibration 유효성을 대체합니다. 제조사 고정
 JointMapper 좌표계를 사용하며 영점·범위·목표·NVS 데이터는 변경하지 않습니다.
@@ -137,5 +143,5 @@ GUI에는 bypass를 켜는 제어 기능이 없으며, 개발용 우회를 정�
 표시합니다. 신규 필드가 없으면 우회는 허용하지 않습니다.
 
 Bypass는 물리적으로 보정된 기구임을 보증하지 않습니다. 이번 변경에서는
-`MOTOR_POSITION_MOVE_OUTPUT_ENABLE=0`, `MOTOR_POSITION_STOP_OUTPUT_ENABLE=0`을
-유지합니다. 실제 NVS 기록·펌웨어 업로드·모터 구동 시험은 수행하지 않았습니다.
+`MOTOR_POSITION_MOVE_OUTPUT_ENABLE=1`, `MOTOR_POSITION_STOP_OUTPUT_ENABLE=1`이
+현재 커밋된 개발용 기본값입니다. 2026-12-06 UART CLI 실기 MOVE→STOP→새 목표 MOVE가 보고되었으며, 정식 NVS calibration 등록·실제 기구 보정은 미검증입니다.

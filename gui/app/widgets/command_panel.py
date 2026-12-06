@@ -8,7 +8,7 @@ class CommandPanel(QGroupBox):
     send = Signal(str)
 
     def __init__(self) -> None:
-        super().__init__("Command — 읽기 전용 allowlist")
+        super().__init__("Command — RAW JSON read/write")
         layout = QGridLayout(self)
         self.input = QLineEdit('{"T":211}')
         self.input.setMaxLength(512)
@@ -38,7 +38,7 @@ class CommandPanel(QGroupBox):
         self.history = QComboBox()
         self.history.setPlaceholderText("최근 전송 명령")
         self.history.activated.connect(lambda i: self.input.setText(self.history.itemText(i)))
-        self.result = QLabel("자동 조회 OFF. accepted는 동작 완료가 아닙니다.")
+        self.result = QLabel("RAW 쓰기 허용 (승인 필요). 펌웨어 안전 검사 유지; ACK는 완료가 아닙니다.")
         self.result.setWordWrap(True)
         layout.addWidget(self.history, 4, 0, 1, 4)
         layout.addWidget(self.result, 5, 0, 1, 4)

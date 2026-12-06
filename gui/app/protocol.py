@@ -39,16 +39,25 @@ def load_json(text: str) -> Any:
         raise ValueError(f"Invalid JSON: {exc}") from exc
 
 
-def encode_command(text: str, *, register_access: bool = False) -> tuple[int, bytes]:
-    """Canonical read-only queries; T233 requires the diagnostics scheduler path."""
+def encode_command(text: str, *, register_access: bool = False,
+                   allow_write: bool = False) -> tuple[int, bytes]:
+    """Canonical JSON framing. Raw writes are an explicit GUI operator path.
+
+    Firmware remains the final authority for target, state and torque admission.
+    The SerialWorker still permits only one outstanding UART request.
+    """
     if len(text.encode("utf-8")) > 512:
         raise ValueError("명령은 512 bytes 이하여야 합니다")
     data = load_json(text)
-    if not isinstance(data, dict) or 'T' not in data:
-        raise ValueError('허용 형식: {"T":211}; 추가 필드/배열/복수 명령 금지')
-    command = data["T"]
-    if type(command) is not int or command not in (*COMMANDS, 233, 240, 241):
-        raise ValueError("읽기 전용 T211/219/220/221/222/229/230/232만 허용합니다")
+    if not isinstance(data, dict) or type(data.get('T')) is not int:
+        raise ValueError('JSON object with integer T required')
+    command = data['T']
+    if command < 0 or command > 65535:
+        raise ValueError('T must be an unsigned 16-bit integer')
+    if allow_write:
+        return command, (json.dumps(data, separators=(",", ":"), allow_nan=False) + "\n").encode()
+    if command not in (*COMMANDS, 233, 240, 241):
+        raise ValueError("읽기 요청 이외는 명시적 raw write 경로로만 허용합니다")
     if command == 233:
         if not register_access:
             raise ValueError('T233은 Servo Feedback의 Register Read에서만 사용하세요')
@@ -235,6 +244,11 @@ class RequestGate:
         if data.get("ok") is False:
             return f"Firmware error ({latency:.0f} ms): {data.get('error', data.get('status'))}"
         return f"조회 응답 수신 ({latency:.0f} ms); 동작 완료 판정 아님"
+
+    def begin_raw(self, command: int, now: float) -> None:
+        if not self.connected or self.pending is not None or not 0 <= command <= 65535:
+            raise ValueError('Raw command blocked or request pending')
+        self.pending, self.started = command, now
 
     def begin_action(self, command: int, now: float) -> None:
         if not self.connected or self.pending is not None or command not in (102, 210, 215, 217, 231):

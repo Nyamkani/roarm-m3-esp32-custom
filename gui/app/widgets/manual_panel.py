@@ -88,7 +88,8 @@ class ManualPanel(QGroupBox):
                   status.get('torque_off_verified', 'UNKNOWN'), status.get('feedback_valid', 'UNKNOWN'),
                   control.status_stamp, f"{control.park_verified} (물리 위치 보증 아님)",
                   f"{status.get('application_ready', 'UNKNOWN')} / {status.get('application_ready_reason', 'UNKNOWN')} "
-                  "(수동 명령 허가와 별도)")
+                  f"/ Calibration bypass={status.get('calibration_bypass_active', 'UNKNOWN')} "
+                  "(개발용 우회는 정식 보정 아님; 수동 명령 허가와 별도)")
         for label, value in zip(self.status_labels.values(), values):
             label.setText(str(value))
         for name, button in self.buttons.items():

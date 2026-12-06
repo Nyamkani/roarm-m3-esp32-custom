@@ -1049,6 +1049,7 @@ void MotorInterface::EnterState(MotorInterfaceState state)
         case MotorInterfaceState::PARKING:
             park_stop_pending_ = false;
             park_command_ = {};
+            park_last_valid_feedback_ = {};
             park_command_initialized_ = false;
             park_goal_busy_ = false;
             park_torque_verified_ = 0;
@@ -1692,6 +1693,34 @@ void MotorInterface::StateArmed()
     ProcessCommunicationFSM();
 }
 
+void MotorInterface::LogParkTimeout() const
+{
+    const int64_t now = esp_timer_get_time();
+    ESP_LOGE(TAG, "PARK timeout phase=%u stage=%u comm=%u command_valid=%u; servo torque may remain enabled",
+             static_cast<unsigned>(park_phase_), static_cast<unsigned>(park_stage_),
+             static_cast<unsigned>(comm_state_), static_cast<unsigned>(park_command_initialized_));
+    for (size_t i = 0; i < MOTOR_COUNT; ++i)
+    {
+        const auto& fb = park_last_valid_feedback_.motors[i];
+        if (!fb.valid)
+        {
+            ESP_LOGE(TAG, "PARK timeout id=%u final_goal=%d feedback=UNAVAILABLE; errors=NA",
+                     static_cast<unsigned>(SERVO_IDS[i]), static_cast<int>(PARK_GOALS[i]));
+            continue;
+        }
+        ESP_LOGE(TAG, "PARK timeout id=%u final_goal=%d commanded_goal=%d command_valid=%u "
+                 "last_valid_position=%d velocity=%d feedback_timestamp_us=%lld age_us=%lld "
+                 "target_error=%ld tracking_error=%ld",
+                 static_cast<unsigned>(SERVO_IDS[i]), static_cast<int>(PARK_GOALS[i]),
+                 static_cast<int>(park_command_.motors[i].target_position),
+                 static_cast<unsigned>(park_command_initialized_),
+                 static_cast<int>(fb.position), static_cast<int>(fb.velocity),
+                 static_cast<long long>(fb.timestamp_us), static_cast<long long>(now - fb.timestamp_us),
+                 static_cast<long>(PARK_GOALS[i] - fb.position),
+                 static_cast<long>(park_command_.motors[i].target_position - fb.position));
+    }
+}
+
 void MotorInterface::StateParking()
 {
     RecordPositionTracking(false, false, false, true);
@@ -1730,7 +1759,7 @@ void MotorInterface::StateParking()
     if (esp_timer_get_time() - park_start_us_ > PARK_TIMEOUT_US)
     {
         tracking_reason_ = tracking::Reason::TIMEOUT;
-        ESP_LOGE(TAG, "PARK timeout; servo torque may remain enabled");
+        LogParkTimeout(); // Before EnterError invalidates current feedback.
         EnterError();
         return;
     }
@@ -1780,6 +1809,13 @@ void MotorInterface::StateParking()
                 EnterError();
                 return;
             }
+            for (size_t i : {size_t{1}, size_t{2}})
+            {
+                if (preflight.motors[i].position < 0 || preflight.motors[i].position > 4095 ||
+                    std::abs(static_cast<int32_t>(preflight.motors[i].velocity)) > position_settlement::SETTLE_VELOCITY_LIMIT)
+                { EnterError(); return; }
+            }
+            park_last_valid_feedback_ = preflight;
             if (!park_shoulder_path_.Begin(preflight.motors[1].position,
                     preflight.motors[2].position, PARK_GOALS[1], PARK_GOALS[2],
                     HOME_PARK_STEP_COUNTS))
@@ -1787,12 +1823,6 @@ void MotorInterface::StateParking()
                 ESP_LOGE(TAG, "Park aborted: initial shoulder path unsafe (offset/direction/travel)");
                 EnterError();
                 return;
-            }
-            for (size_t i : {size_t{1}, size_t{2}})
-            {
-                if (preflight.motors[i].position < 0 || preflight.motors[i].position > 4095 ||
-                    std::abs(static_cast<int32_t>(preflight.motors[i].velocity)) > position_settlement::SETTLE_VELOCITY_LIMIT)
-                { EnterError(); return; }
             }
             for (size_t i = 0; i < MOTOR_COUNT; ++i)
                 park_command_.motors[i].target_position =
@@ -2165,7 +2195,8 @@ void MotorInterface::StateHoming()
                 home_progress_snapshot_.store(11u); // COMPLETED, stage 0
                 ChangeState(MotorInterfaceState::ARMED);
                 session_full_home_.store(home_scope_active_ == HomeScope::FULL &&
-                    IsInitializationComplete() && IsCalibrationValid());
+                    IsInitializationComplete() &&
+                    application_readiness::CalibrationPermitted(IsCalibrationValid()));
             }
             return;
         }
@@ -2756,17 +2787,18 @@ void MotorInterface::CommProcess()
         {
             // Re-capture latest complete cycle: first packet holds BOTH actual
             // positions. Revalidate the path rather than snap to symmetry.
-            if (!park_shoulder_path_.Begin(cycle_feedback_.motors[1].position,
-                    cycle_feedback_.motors[2].position, PARK_GOALS[1], PARK_GOALS[2],
-                    HOME_PARK_STEP_COUNTS))
-            { EnterError(); return; }
             for (size_t i : {size_t{1}, size_t{2}})
             {
                 if (std::abs(static_cast<int32_t>(cycle_feedback_.motors[i].velocity)) >
                     position_settlement::SETTLE_VELOCITY_LIMIT)
                 { EnterError(); return; }
-                park_command_.motors[i].target_position = cycle_feedback_.motors[i].position;
             }
+            if (!park_shoulder_path_.Begin(cycle_feedback_.motors[1].position,
+                    cycle_feedback_.motors[2].position, PARK_GOALS[1], PARK_GOALS[2],
+                    HOME_PARK_STEP_COUNTS))
+            { EnterError(); return; }
+            for (size_t i : {size_t{1}, size_t{2}})
+                park_command_.motors[i].target_position = cycle_feedback_.motors[i].position;
             park_seed_pending_ = false;
             park_last_goal_us_ = now_us;
         }
@@ -3136,6 +3168,9 @@ void MotorInterface::CommComplete()
     ready_feedback=ready_feedback && position_move::ValidGoals(ready_raw) &&
         std::abs(int(ready_raw[1])+ready_raw[2]-4094)<=position_move::FEEDBACK_COUPLING_LIMIT;
     application_feedback_ms_.store(ready_feedback?static_cast<uint32_t>(oldest/1000)+1:0);
+    if (state_ == MotorInterfaceState::PARKING &&
+        ValidateFeedback(cycle_feedback_, esp_timer_get_time()))
+        park_last_valid_feedback_ = cycle_feedback_;
     // All seven feedback responses were validated.
     feedback_snapshot_.Write(cycle_feedback_);
 #if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION

@@ -272,6 +272,7 @@ public:
     // Until a mechanical reference/offset has actually been verified,
     // this stays false. Neither HOME nor PARK is calibration.
     bool IsCalibrationValid() const { return calibration_valid_.load(); }
+    bool IsCalibrationBypassActive() const { return application_readiness::CalibrationBypassActive(); }
     uint32_t GetCalibrationSchemaVersion() const { return arm_calibration::kSchemaVersion; }
     bool HasVerifiedCalibrationRecord() const {
         return calibration_snapshot_.record_verified;
@@ -501,6 +502,9 @@ private:
     bool park_busy_ = false;
     bool park_stop_pending_ = false;
     MotorCommandFrame park_command_{};
+    // Current PARK run only; last complete fresh frame, retained across RX failure.
+    MotorFeedbackFrame park_last_valid_feedback_{};
+    void LogParkTimeout() const;
     bool park_command_initialized_ = false;
     bool park_goal_busy_ = false;
     uint8_t park_torque_verified_ = 0;

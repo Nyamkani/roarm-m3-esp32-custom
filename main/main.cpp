@@ -278,6 +278,7 @@ void HandleJsonLine(const char* json) {
             "\"torque_off_verified\":%s,"
             "\"initialization_complete\":%s,"
             "\"calibration_valid\":%s,"
+            "\"calibration_bypass_active\":%s,"
             "\"application_ready\":%s,\"application_ready_reason\":\"%s\","
             "\"move_allowed\":%s,"
             "\"vendor_park_enabled\":%s,"
@@ -297,6 +298,7 @@ void HandleJsonLine(const char* json) {
             motor_interface.IsTorqueOffVerified() ? "true" : "false",
             motor_interface.IsInitializationComplete() ? "true" : "false",
             motor_interface.IsCalibrationValid() ? "true" : "false",
+            motor_interface.IsCalibrationBypassActive() ? "true" : "false",
             app_ready ? "true" : "false",
             ready_reason,
             app_ready ? "true" : "false",
@@ -339,6 +341,7 @@ void HandleJsonLine(const char* json) {
             "\"application_ready\":%s,\"application_ready_reason\":\"%s\","
             "\"initialization_complete\":%s,"
             "\"calibration_valid\":%s,"
+            "\"calibration_bypass_active\":%s,"
             "\"move_allowed\":%s,"
             "\"execution_enabled\":false}\n",
             motor_interface.IsInitializationComplete() ? "COMPLETED" :
@@ -347,6 +350,7 @@ void HandleJsonLine(const char* json) {
             ready_reason,
             motor_interface.IsInitializationComplete() ? "true" : "false",
             motor_interface.IsCalibrationValid() ? "true" : "false",
+            motor_interface.IsCalibrationBypassActive() ? "true" : "false",
             app_ready ? "true" : "false");
         return;
     }

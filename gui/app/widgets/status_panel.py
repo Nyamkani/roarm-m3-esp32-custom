@@ -66,7 +66,9 @@ class StatusPanel(QGroupBox):
                     label.setText("UNKNOWN (T211 조회 실패)")
             return
         if command == 219:
-            self.initialization.setText('Initialization: ' + data['initialization_status'])
+            self.initialization.setText('Initialization: ' + data['initialization_status'] +
+                ' / Calibration bypass=' + str(data.get('calibration_bypass_active', 'UNKNOWN')) +
+                (' — 개발용, 정식 Calibration 아님' if data.get('calibration_bypass_active') is True else ''))
         if command == 220:
             self.calibration.setText(
                 f"Calibration: persisted={data['persisted']} / record_verified={data['record_verified']} / "
@@ -79,7 +81,7 @@ class StatusPanel(QGroupBox):
         # Primary status is always the same T211 snapshot used by Manual Control.
         # Other responses remain in their own detail tabs, never overwrite the FSM.
         if command == 211:
-            for key in ("application_ready", "application_ready_reason"):
+            for key in ("application_ready", "application_ready_reason", "calibration_bypass_active"):
                 update.setdefault(key, "UNKNOWN")
             for key, label in self.labels.items():
                 if key in update:

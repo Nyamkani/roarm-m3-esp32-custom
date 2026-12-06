@@ -51,7 +51,9 @@ class PositionPanel(QWidget):
         status=control.status if model.connected and control.fresh(now) else {}
         self.readiness.setText(
             f"Initialization={status.get('initialization_complete', 'UNKNOWN')} / "
-            f"Calibration={status.get('calibration_valid', 'UNKNOWN')}\n"
+            f"Calibration={status.get('calibration_valid', 'UNKNOWN')} / "
+            f"Bypass={status.get('calibration_bypass_active', 'UNKNOWN')}\n"
+            + ('개발용 Calibration Bypass 활성 — 정식 보정 완료 아님\n' if status.get('calibration_bypass_active') is True else '') +
             f"Application {'READY' if status.get('application_ready') is True else 'NOT_READY'}: "
             f"{status.get('application_ready_reason', 'UNKNOWN')}")
         self.summary.setText(f'{model.state} / {model.phase} | Motor={control.status.get("state", "UNKNOWN")} | '

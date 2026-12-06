@@ -24,8 +24,15 @@ assert not w.position_panel.buttons['move'].isEnabled()
 # Fresh post-FULL-HOME T211 grants GUI permission; GUI never derives it from history.
 feed(motor(operation='HOME',operation_status='COMPLETED',application_ready=True,application_ready_reason='READY'))
 assert w.position_panel.buttons['move'].isEnabled()
+feed(motor(calibration_valid=False,calibration_bypass_active=True))
+assert w.position_panel.buttons['move'].isEnabled()
+assert '정식 보정 완료 아님' in w.position_panel.readiness.text()
+assert 'Calibration=False' in w.position_panel.readiness.text()
+feed(motor(calibration_valid=False,calibration_bypass_active=False))
+assert not w.position_panel.buttons['move'].isEnabled()
 view=StatusPanel()
-view.update_response({'T':219,'initialization_status':'COMPLETED'})
+view.update_response({'T':219,'initialization_status':'COMPLETED','calibration_bypass_active':True})
+assert '정식 Calibration 아님' in view.initialization.text()
 assert 'COMPLETED' in view.initialization.text()
 for persisted,valid,reason in ((False,False,'NOT_FOUND'),(True,False,'MECHANICAL_UNVERIFIED'),(True,True,'VALID')):
     view.update_response(dict(T=220,persisted=persisted,calibration_valid=valid,record_verified=persisted,

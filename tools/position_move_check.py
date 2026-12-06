@@ -457,6 +457,28 @@ int main(){
  ServoPositions mapped{};assert(JointMapper::ToServoPositions(expected,mapped));
  for(unsigned i=0;i<7;++i)assert(update.hold_command_.motors[i].target_position==mapped.counts[i]);
 
+
+ // Measured shoulder residual with Base-only request: real adapter retains first HOLD.
+ {
+  MotorInterface m;
+  position_move::Goals start{2047,1695,2397,2047,2047,2047,2047};
+  ServoPositions requested{};requested.counts=start;
+  requested.counts[0]=3071;requested.counts[2]=2399;
+  for(unsigned i=0;i<7;++i){m.hold_command_.motors[i].target_position=start[i];
+   m.cycle_feedback_.motors[i].position=start[i];m.cycle_feedback_.motors[i].timestamp_us=clock_us;}
+  JointAngles target{};assert(JointMapper::ToJointAngles(requested,target));
+  assert(m.RequestPositionMove(target));
+  assert(m.ProcessPositionMove(clock_us));
+  assert(m.GetPositionMoveRequestStatus()==position_move::Status::ACCEPTED);
+  for(unsigned i=0;i<7;++i)assert(m.hold_command_.motors[i].target_position==start[i]);
+  for(int n=0;n<500;++n){clock_us+=10000;auto old=m.hold_command_;
+   assert(m.ProcessPositionMove(clock_us));
+   for(unsigned i=0;i<7;++i)assert(std::abs(m.hold_command_.motors[i].target_position-old.motors[i].target_position)<=5);
+   assert(std::abs(m.hold_command_.motors[1].target_position+m.hold_command_.motors[2].target_position-4094)<=2);
+   m.FeedbackTick();m.Complete();
+  }
+  assert(m.GetPositionMoveStatus()==position_move::Status::SETTLED);
+ }
  // Start from a previously generated command, not a feedback recapture.
  // Larger measured initial offset still has the original admission policy.
  for(int offset:{-1,1,2}) {

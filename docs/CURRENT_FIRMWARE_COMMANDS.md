@@ -114,3 +114,9 @@ mechanical and fixed-JointMapper compatibility independently. No calibration
 registration/write command is exposed; empty/invalid records keep MOVE blocked.
 See [APPLICATION_READINESS.md](APPLICATION_READINESS.md). Motor FSM READY and
 Application READY are different. MOVE/STOP output gates remain OFF.
+
+
+T211/T219 additionally report `calibration_bypass_active` (boolean, default false).
+This development compile flag replaces only calibration admission, not actual
+`calibration_valid`, NVS verification, FULL HOME, or physical MOVE/STOP gates.
+See APPLICATION_READINESS.md, Development Calibration Bypass.

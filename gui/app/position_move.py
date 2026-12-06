@@ -132,7 +132,9 @@ class PositionController:
         if status.get('state') != 'ARMED' or status.get('control_mode') != 'POSITION': return 'ARMED / POSITION 필요'
         if status.get('application_ready') is not True:
             return 'Application NOT_READY: ' + str(status.get('application_ready_reason', 'UNKNOWN'))
-        for field in ('move_allowed','initialization_complete','calibration_valid'):
+        if status.get('calibration_valid') is not True and status.get('calibration_bypass_active') is not True:
+            return 'calibration_valid=false/unknown (development bypass OFF/unknown)'
+        for field in ('move_allowed','initialization_complete'):
             if status.get(field) is not True: return f'{field}=false/unknown'
         if not all(self.fresh(t, now) for t in (240,241)): return '최신 T240/T241 필요'
         if any(self.cache[t][0]['ok'] is not True for t in (240,241)): return 'T240/T241 조회 실패'

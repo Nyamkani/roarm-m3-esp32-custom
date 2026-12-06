@@ -56,7 +56,8 @@ struct MotorInterface {
  MotorCommState comm_state_=MotorCommState::IDLE;
  MotorInterfaceState state_=MotorInterfaceState::ERROR;
  tracking::Reason tracking_reason_=tracking::Reason::NONE;
- MotorFeedbackFrame park_command_,cycle_feedback_,input;
+ MotorFeedbackFrame park_command_,cycle_feedback_,input,park_last_valid_feedback_;
+ int timeout_logs=0;void LogParkTimeout()const {}
  PreflightResult preflight=PreflightResult::READY;
  PreflightResult CheckEntryFeedback(MotorFeedbackFrame& f,int64_t,const char*){f=input;return preflight;}
  void RecordPositionTracking(bool,bool,bool,bool){}
@@ -78,6 +79,25 @@ int main(){
   assert(m.error==(std::abs(error)>12));
   if(!m.error){assert(m.park_phase_==MotorInterface::ParkPhase::MOVE);assert(m.park_command_.motors[1].target_position==2000);assert(m.park_command_.motors[2].target_position==2094+error);}
  }
+ for(auto a : {1013,1021,1023,1033}) for(auto b : {3061,3071,3081}) {
+  MotorInterface m;m.input.motors[1].position=a;m.input.motors[2].position=b;
+  for(int i=0;i<3;++i)m.StateParking();
+  bool safe=std::abs(a+b-4094)<=12;
+  assert(m.error!=safe);
+  if(safe){
+   m.cycle_feedback_=m.input;m.Seed();assert(!m.error);
+   assert(m.park_command_.motors[1].target_position==a && m.park_command_.motors[2].target_position==b);
+  }
+ }
+ for(int index : {1,2}) for(int velocity : {-51,51}) {
+  MotorInterface m;m.input.motors[1].position=1021;m.input.motors[2].position=3071;
+  m.input.motors[index].velocity=velocity;for(int i=0;i<3;++i)m.StateParking();assert(m.error);
+  MotorInterface seed;seed.cycle_feedback_.motors[1].position=1021;seed.cycle_feedback_.motors[2].position=3071;
+  seed.cycle_feedback_.motors[index].velocity=velocity;seed.Seed();assert(seed.error);
+ }
+ MotorInterface stale;stale.preflight=MotorInterface::PreflightResult::FAILED;
+ stale.input.motors[1].position=1021;stale.input.motors[2].position=3071;
+ for(int i=0;i<3;++i){stale.StateParking();}assert(stale.error && !stale.park_command_initialized_);
  MotorInterface actual;actual.input.motors[1].position=3126;actual.input.motors[2].position=977;
  for(int i=0;i<3;++i) { actual.StateParking(); }
  assert(!actual.error);

@@ -7,10 +7,10 @@
 
 // Ordinary MOVE only. Does not change HOME/PARK cadence, targets or registers.
 #ifndef MOTOR_POSITION_MOVE_OUTPUT_ENABLE
-#define MOTOR_POSITION_MOVE_OUTPUT_ENABLE 0
+#define MOTOR_POSITION_MOVE_OUTPUT_ENABLE 1
 #endif
 #ifndef MOTOR_POSITION_STOP_OUTPUT_ENABLE
-#define MOTOR_POSITION_STOP_OUTPUT_ENABLE 0
+#define MOTOR_POSITION_STOP_OUTPUT_ENABLE 1
 #endif
 namespace position_move {
 using Goals = std::array<int16_t, 7>;
@@ -48,6 +48,8 @@ inline const char* Name(Status s) {
 inline bool ValidSpeed(int speed) { return speed >= SPEED_MIN && speed <= SPEED_MAX; }
 // Command quantization allowance, NOT a measured mechanical alignment limit.
 inline constexpr int RETARGET_QUANTIZATION_LIMIT = 1;
+// Bounded measured-pose hold correction; not a mechanical coupling limit.
+inline constexpr int SHOULDER_HOLD_CORRECTION = 2;
 enum class StartSource { FEEDBACK, COMMANDED_RETARGET };
 struct Request { Goals goals{}; uint32_t epoch=0; int speed=SPEED_DEFAULT; };
 class Limiter {
@@ -62,18 +64,23 @@ public:
         }
         const int offset=std::abs(int(start[1])+start[2]-4094);
         const int da=int(goal[1])-start[1], db=int(goal[2])-start[2];
-        if (goal[1]+goal[2]!=4094 || int64_t(da)*db>0) return false;
+        const bool measured_hold = source == StartSource::FEEDBACK &&
+            offset <= START_COUPLING_LIMIT &&
+            std::abs(da) <= SHOULDER_HOLD_CORRECTION &&
+            std::abs(db) <= SHOULDER_HOLD_CORRECTION;
+        if (goal[1]+goal[2]!=4094 || (!measured_hold && int64_t(da)*db>0)) return false;
         if (source == StartSource::COMMANDED_RETARGET) {
             // Only the previous commanded goal may use this quantization rule.
             // No immediate projection: Begin keeps both starting goals intact.
             // A stationary axis is allowed for a one-count rounding correction.
             if (offset > RETARGET_QUANTIZATION_LIMIT) return false;
-        } else {
+        } else if (!measured_hold) {
             // Preserve measured-start admission: distribute mechanical offset
             // over substantial opposed travel, never a one-sided alignment.
             if (offset>START_COUPLING_LIMIT || (offset && (int64_t(da)*db>=0 ||
                 std::min(std::abs(da),std::abs(db)) < 10*MAX_INCREMENT))) return false;
         }
+        hold_correction_=measured_hold;
         start_=current_=start;goal_=goal;speed_=speed;last_us_=now;valid_=true;
         return true;
     }
@@ -104,6 +111,11 @@ public:
         distance=distance_;rate=command_rate_;
         return true;
     }
+    // STOP may retain this measured residual, never project either axis.
+    bool HasHoldCorrection() const { return hold_correction_; }
+    int StopCouplingLimit() const {
+        return hold_correction_ ? std::max(1,std::abs(int(start_[1])+start_[2]-4094)) : 1;
+    }
     int64_t DurationBudgetUs() const { return (int64_t(distance_)*1000000+speed_-1)/speed_ + 5000000; }
     const Goals& Current() const {return current_;}
     const Goals& Goal() const {return goal_;}
@@ -112,6 +124,7 @@ private:
     int distance_=0,speed_=SPEED_DEFAULT;
     int64_t last_us_=0,progress_=0;
     bool valid_=false;
+    bool hold_correction_=false;
     bool rate_known_=false;
     double command_rate_=0;
 };

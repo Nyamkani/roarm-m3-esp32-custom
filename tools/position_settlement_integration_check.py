@@ -70,6 +70,7 @@ struct MotorInterface {
     bool uart_success=true, hold_possible=true, fault_hold=false, error=false;
     int SendRequest(const uint8_t*,size_t,int) { return uart_success?0:3; }
     bool TryEnterHomeFaultHoldFromSnapshot() { fault_hold=hold_possible; return hold_possible; }
+    int timeout_logs=0;void LogParkTimeout() { ++timeout_logs; }
     void EnterError() { error=true; }
     int SendSyncPosition(const MotorCommandFrame& command) TX
     void HomeWatchdog() { WATCH }
@@ -105,7 +106,7 @@ int main() {
     ++clock_us; m.HomeWatchdog(); assert(m.fault_hold && m.tracking_reason_==tracking::Reason::TIMEOUT);
     MotorInterface fail; fail.hold_possible=false; fail.HomeWatchdog(); assert(fail.error);
     MotorInterface park; clock_us=15000000; park.ParkWatchdog(); assert(!park.error);
-    ++clock_us; park.ParkWatchdog(); assert(park.error && park.tracking_reason_==tracking::Reason::TIMEOUT);
+    ++clock_us; park.ParkWatchdog(); assert(park.timeout_logs==1); assert(park.error && park.tracking_reason_==tracking::Reason::TIMEOUT);
     std::cout << "PASS production SYNC_WRITE/T232 consistency, ID13 exclusion, HOME/PARK watchdogs\n";
 }
 '''

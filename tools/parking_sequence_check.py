@@ -29,7 +29,7 @@ def main() -> None:
     selector = block(source, "bool MotorInterface::IsParkStageServo(")
     move = block(source, "if (now_us - park_last_goal_us_ >= PARK_GOAL_PERIOD_US)")
     completion = block(source[source.index("void MotorInterface::CommComplete()"):],
-                       "if (state_ == MotorInterfaceState::PARKING &&")
+                       "if (state_ == MotorInterfaceState::PARKING &&\n        park_phase_ == ParkPhase::MOVE")
     # Both production paths must use the same stage selector.
     assert "!IsParkStageServo(i)" in move
     assert "!IsParkStageServo(i)" in completion

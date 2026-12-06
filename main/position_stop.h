@@ -16,7 +16,8 @@ public:
             return Fail("STOP_RATE_UNAVAILABLE");
         start_=current_=commanded;
         const int pair=start_[1]+start_[2]-4094;
-        if(std::abs(pair)>1 || int64_t(direction_[1])*direction_[2]>0) return Fail("STOP_COMMAND_COUPLING");
+        coupling_limit_=move.StopCouplingLimit();
+        if(std::abs(pair)>coupling_limit_ || (!move.HasHoldCorrection() && int64_t(direction_[1])*direction_[2]>0)) return Fail("STOP_COMMAND_COUPLING");
         planned_distance_=velocity_*velocity_/(2*STOP_DECELERATION_COUNTS_S2);
         if(distance_==0 && velocity_!=0) return Fail("STOP_RATE_UNAVAILABLE");
         // Check continuous endpoint as well as integer goals. Never clip a stop
@@ -28,8 +29,9 @@ public:
             if(end<low[i] || end>high[i]) return Fail("STOP_INSUFFICIENT_RANGE");
         }
         const double end_pair=pair+(Ratio(1)+Ratio(2))*planned_distance_;
-        // Opposed truncations yield floor/ceil of this sum throughout the path.
-        if(end_pair < -1.0 || end_pair > 1.0) return Fail("STOP_COMMAND_COUPLING");
+        // Check the continuous coupling endpoint, then every integer output.
+        // Only a measured hold-correction path may retain its original residual.
+        if(end_pair < -double(coupling_limit_) || end_pair > double(coupling_limit_)) return Fail("STOP_COMMAND_COUPLING");
         last_us_=now;valid_=true;
         return true;
     }
@@ -50,7 +52,7 @@ public:
             if(std::abs(int(next[i])-current_[i])>MAX_INCREMENT) return Fail("STOP_INCREMENT_ERROR");
         }
         if(!ValidGoals(next)) return Fail("STOP_INVALID_COMMAND");
-        if(std::abs(next[1]+next[2]-4094)>1) return Fail("STOP_COMMAND_COUPLING");
+        if(std::abs(next[1]+next[2]-4094)>coupling_limit_) return Fail("STOP_COMMAND_COUPLING");
         current_=next;return true;
     }
     const char* Error() const {return error_;}
@@ -64,6 +66,7 @@ private:
     double Ratio(unsigned i) const {return distance_ ? double(direction_[i])/distance_ : 0;}
     Goals start_{},current_{},direction_{};
     int distance_=0;
+    int coupling_limit_=1;
     int64_t last_us_=0;
     double velocity_=0,displacement_=0,planned_distance_=0;
     bool valid_=false;

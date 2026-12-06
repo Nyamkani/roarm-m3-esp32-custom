@@ -218,3 +218,33 @@ T232/T233 and 1350 retargets. Deceleration test maximum observed pair-sum error:
 1 count; maximum individual increment: 5 counts. ESP-IDF v6.1 project build PASS;
 local log `build/deceleration-stop-build.log`. `git diff --check` PASS. Original
 worktree untouched; no commit/push/PR/flash/motor operation.
+
+
+## Measured shoulder hold correction
+
+A first MOVE with a canonical shoulder goal within **2 counts per servo** of
+fresh measured feedback may use common-progress interpolation even if the old
+50-count opposed-travel condition is not met. Example: measured 1695/2397,
+requested 1695/2399, plus a Base move. This small diagnostic trial envelope is
+separate from START_COUPLING_LIMIT (unchanged at 10), feedback coupling (32)
+and tracking (160). Canonical target sum 4094 and joint ranges remain required.
+Outside this envelope the original opposed-direction/minimum-travel checks apply.
+
+Begin preserves both actual positions; there is no immediate mirror/projection.
+Each axis advances at the existing rate, capped at 5 counts per update. Small
+same-direction corrections are admitted only inside the 2-count envelope; this
+is not proof of mechanical safety. First-MOVE feedback/HOLD agreement and
+stationary checks in MotorInterface are unchanged.
+
+Deceleration STOP inherits the admitted measured path's initial coupling envelope
+(maximum 4 counts for this exception), rather than assuming every command sum is
+already within one count. It checks the continuous endpoint and every integer
+output; it never snaps to symmetry. Existing paths retain their one-count STOP
+envelope. A stop whose endpoint leaves its envelope is still rejected. STOP
+settlement and feedback/tracking checks are unchanged. Retarget admission remains
+strict: while a residual exceeds one count a replacement can be rejected, without
+interrupting the active move. The final MOVE goal remains exactly canonical.
+
+Run `python3 tools/position_move_hold_check.py` and the existing
+`tools/position_move_check.py`. Physical stress and braking remain unverified.
+Output gate settings, Application READY, Calibration, HOME and PARK are unchanged.

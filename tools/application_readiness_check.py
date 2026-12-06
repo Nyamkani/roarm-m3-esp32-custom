@@ -121,6 +121,16 @@ int main(){
  m.ChangeState(MotorInterfaceState::ARMING);m.ChangeState(MotorInterfaceState::ARMED);assert(!m.ready());
  m.home_scope_active_=HomeScope::BASE_ONLY;m.VerifiedFullHome();assert(!m.ready());
  m.home_scope_active_=HomeScope::FULL;m.VerifiedFullHome();assert(m.ready());
+ m.calibrated=false;m.session_full_home_=false;
+ assert(!m.ready()); // bypass cannot replace FULL HOME
+ m.VerifiedFullHome();assert(m.ready()==application_readiness::CalibrationBypassActive());
+ assert(!m.IsCalibrationValid()); // never forge the diagnostic flag
+ m.initialization_complete_=false;assert(!m.ready());m.initialization_complete_=true;
+ clock_us=130000;assert(!m.ready());clock_us=100000;
+ m.status=position_move::Status::UNKNOWN;assert(!m.ready());m.status=position_move::Status::IDLE;
+ m.ChangeState(MotorInterfaceState::DISARMING);assert(!m.ready());
+ m.ChangeState(MotorInterfaceState::ARMED);assert(!m.ready());
+ m.calibrated=true;m.VerifiedFullHome();assert(m.ready());
  for(auto state:{position_move::Status::RUNNING,position_move::Status::SETTLED,position_move::Status::STOPPING,position_move::Status::STOPPED_HOLD}){m.status=state;assert(m.ready());}
  m.status=position_move::Status::UNKNOWN;assert(!m.ready());m.status=position_move::Status::IDLE;
  clock_us=130000;assert(!m.ready());clock_us=100000;
@@ -133,8 +143,10 @@ int main(){
 }
 """
  (d/'hooks.cpp').write_text(stub+'void MotorInterface::StateInit()'+init+'const char* MotorInterface::GetApplicationReadyReason() const'+reason+'void MotorInterface::ChangeState(MotorInterfaceState next)'+transition+tests)
- subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Werror','-I'+str(root/'main'),str(d/'hooks.cpp'),'-o',str(d/'hooks')],check=True)
- subprocess.run([str(d/'hooks')],check=True)
+ for bypass in (0,1):
+  subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Werror',f'-DMOTOR_CALIBRATION_TEST_BYPASS={bypass}','-I'+str(root/'main'),str(d/'hooks.cpp'),'-o',str(d/'hooks')],check=True)
+  subprocess.run([str(d/'hooks')],check=True)
+  print(f'PASS Calibration bypass={bypass}, true calibration flag preserved')
  # Check that FULL grant follows all existing HOME final feedback/reference checks.
  grant=source.index('session_full_home_.store(home_scope_active_')
  assert source.rfind('std::abs(pos - HOME_REFERENCE_RAW[i]) > allowed_error',0,grant)>source.rfind('else\n            {',0,grant)

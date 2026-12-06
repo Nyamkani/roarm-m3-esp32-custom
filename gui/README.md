@@ -1150,3 +1150,25 @@ Calibration 등록은 비활성이고 GUI에 등록/READY 설정 기능은 없�
 않으면 MOVE는 차단됩니다. 상세 저장 형식과 정책은
 [Application Readiness](../docs/APPLICATION_READINESS.md)를 참조하세요.
 실제 플래시 저장·모터 구동 시험은 수행하지 않았습니다.
+
+
+## Development Calibration Bypass
+
+`main/application_readiness.h`의 `MOTOR_CALIBRATION_TEST_BYPASS` 기본값은 **0**입니다.
+개발 빌드에서 1로 설정하면 READY의 Calibration 허가 조건과 검증된 FULL HOME
+성공 이력 저장 조건에서만 Calibration 유효성을 대체합니다. 제조사 고정
+JointMapper 좌표계를 사용하며 영점·범위·목표·NVS 데이터는 변경하지 않습니다.
+`calibration_valid`는 실제 검증 결과 그대로이며, T211/T219의 별도 boolean
+`calibration_bypass_active`가 컴파일 플래그 활성 여부를 표시합니다(이미 정식
+Calibration이 유효한 경우에도 플래그가 켜져 있으면 true).
+
+INIT, 현재 세션 FULL HOME, ARMED, 피드백 최신성·관절 범위·Shoulder 커플링,
+UNKNOWN/통신 오류/수동 명령 대기 차단은 유지합니다. Servo OFF/PARK/오류 등은
+기존대로 READY를 해제합니다. GUI는 최신 T211의 READY와 기존 조건을 확인한
+뒤 실제 Calibration 또는 명시적인 bypass=true 중 하나를 요구합니다.
+GUI에는 bypass를 켜는 제어 기능이 없으며, 개발용 우회를 정식 보정과 구분해
+표시합니다. 신규 필드가 없으면 우회는 허용하지 않습니다.
+
+Bypass는 물리적으로 보정된 기구임을 보증하지 않습니다. 이번 변경에서는
+`MOTOR_POSITION_MOVE_OUTPUT_ENABLE=0`, `MOTOR_POSITION_STOP_OUTPUT_ENABLE=0`을
+유지합니다. 실제 NVS 기록·펌웨어 업로드·모터 구동 시험은 수행하지 않았습니다.

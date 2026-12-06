@@ -553,8 +553,11 @@ class MainWindow(QMainWindow):
             else:
                 if self.registers.model.active:
                     raise ValueError('Register Diagnostics 완료 후 요청하세요')
-                values = self.position_panel.values() if kind == 'move' else (self.position_panel.speed.value(),) if kind == 'speed' else ()
-                self.position.start(kind, values, self.control, now)
+                if kind == 'resume' and self.position.state != 'STOPPED_HOLD':
+                    raise ValueError('Resume은 STOPPED_HOLD에서만 가능; 새 T102 목표 필요')
+                request_kind = 'move' if kind == 'resume' else kind
+                values = self.position_panel.values() if request_kind == 'move' else (self.position_panel.speed.value(),) if request_kind == 'speed' else ()
+                self.position.start(request_kind, values, self.control, now)
             self.log.append('POSITION_REQUEST', kind + ' / ' + self.position.message)
         except ValueError as exc:
             self.position.message = '접수 거부: ' + str(exc)

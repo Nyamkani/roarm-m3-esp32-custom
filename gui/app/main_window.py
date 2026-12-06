@@ -10,7 +10,7 @@ from app.widgets.tracking_panel import TrackingPanel
 from typing import Any
 from PySide6.QtCore import QTimer, Qt, Slot
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QLabel, QMainWindow, QScrollArea, QSplitter, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QMessageBox, QMainWindow, QScrollArea, QSplitter, QTabWidget, QVBoxLayout, QWidget
 from app.protocol import encode_command
 from app.serial_worker import PortScanner, SerialWorker
 from app.widgets.command_panel import CommandPanel
@@ -42,6 +42,7 @@ class MainWindow(QMainWindow):
         self.diagnostics = Diagnostics()
         self.faults = FaultMonitor()
         self.send_not_before = 0.0
+        self.raw_confirmation = None
         self.control_log_state = None
         root = QWidget()
         self.setCentralWidget(root)
@@ -105,7 +106,7 @@ class MainWindow(QMainWindow):
         self.connection.refresh.clicked.connect(self.refresh_ports)
         self.connection.connect_button.clicked.connect(self.connect_port)
         self.connection.disconnect_button.clicked.connect(self.disconnect_port)
-        self.command.send.connect(self.send_command)
+        self.command.send.connect(self.send_raw_command)
         self.manual.action_requested.connect(self.start_action)
         self.manual.approved.connect(self.confirm_action)
         self.manual.reconcile_requested.connect(self.reconcile_status)
@@ -214,9 +215,47 @@ class MainWindow(QMainWindow):
             self.close()
 
     @Slot(str)
-    def send_command(self, text: str, internal: bool = False, best_effort: bool = False) -> bool:
+    def send_raw_command(self, text: str) -> None:
+        """Raw console bypasses GUI command allowlists, not firmware constraints."""
         try:
-            command, wire = encode_command(text, register_access=internal)
+            command, wire = encode_command(text, allow_write=True)
+            payload = json.loads(wire)
+            read_only = (command in (211,219,220,221,222,229,230,232) and
+                         set(payload).issubset({'T','seq','run','record_type'})) or (
+                         command in (240,241) and len(payload) == 1) or (
+                         command == 233 and 'id' not in payload)
+            if read_only:
+                self.send_command(text)
+                return
+            if self.raw_confirmation is not None:
+                raise ValueError("다른 RAW 명령 확인 중")
+            if not self.connected or self.busy or self.control.active or self.position.reserved:
+                raise ValueError("RAW 쓰기 전 통신/수동제어/POSITION 작업을 마쳐야 합니다")
+            box = QMessageBox(QMessageBox.Icon.Warning, "RAW 쓰기 명령",
+                f"T{command} 쓰기 명령을 전송합니다. GUI는 목표/토크 안전을 검증하지 않습니다.\\n"
+                "펌웨어가 최종 허가하며, ACK는 완료가 아닙니다. 진행하시겠습니까?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+            box.setDefaultButton(QMessageBox.StandardButton.No)
+            self.raw_confirmation = box
+            def done(result: int) -> None:
+                self.raw_confirmation = None
+                if result == QMessageBox.StandardButton.Yes:
+                    if self.send_command(text, raw_write=True):
+                        self.control.status_at = None
+                        self.position.fail('RAW 쓰기 후 상태 불확실 — Position Refresh 필요')
+                        self.position.cache.clear()
+                box.deleteLater()
+            box.finished.connect(done)
+            box.open()
+        except ValueError as exc:
+            self.command.result.setText('RAW 전송 차단: ' + str(exc))
+            self.log.append("ERROR", str(exc))
+
+    @Slot(str)
+    def send_command(self, text: str, internal: bool = False, best_effort: bool = False,
+                     raw_write: bool = False) -> bool:
+        try:
+            command, wire = encode_command(text, register_access=internal, allow_write=raw_write)
             if not self.connected or self.worker is None:
                 raise ValueError("연결되지 않았습니다")
             if self.busy:

@@ -26,7 +26,7 @@ class PositionPanel(QWidget):
         self.feedback = QLabel('T221: 미수신'); self.feedback.setWordWrap(True); layout.addWidget(self.feedback)
         self.buttons = {}
         for name,label in (('load','현재 T221 관절값 불러오기'),('refresh','Refresh Speed / Reconcile T211 + T240 + T241'),
-                           ('move','MOVE / Retarget'),('stop','Deceleration STOP — E-Stop 아님')):
+                           ('move','MOVE / Retarget'),('resume','Resume — 새 T102 목표'),('stop','Deceleration STOP — E-Stop 아님')):
             button=QPushButton(label);button.clicked.connect(lambda checked=False,n=name:self.requested.emit(n))
             self.buttons[name]=button;layout.addWidget(button)
         self.buttons['stop'].setStyleSheet('background:#a34212;color:white;font-weight:bold;padding:8px;')
@@ -60,8 +60,10 @@ class PositionPanel(QWidget):
                              f'T211 {"FRESH" if control.fresh(now) else "STALE"}\n'
                              f'MOVE gate={model.cache.get(240, ({},0))[0].get("output_enabled", "UNKNOWN")} / '
                              f'STOP gate={model.cache.get(241, ({},0))[0].get("output_enabled", "UNKNOWN")}')
-        for kind in ('move','stop','speed'):
-            reason=model.allowed(kind,control,now)
+        for kind in ('move','resume','stop','speed'):
+            reason=model.allowed('move' if kind=='resume' else kind,control,now)
+            if kind=='resume' and model.state != 'STOPPED_HOLD':
+                reason='Resume requires STOPPED_HOLD and a different T102 goal'
             self.buttons[kind].setEnabled(model.phase=='IDLE' and reason is None)
             self.buttons[kind].setToolTip(reason or '승인 전후 새 상태 조회 후 전송')
         self.buttons['refresh'].setEnabled(model.connected and model.phase=='IDLE' and not control.active)

@@ -131,7 +131,7 @@ class ProtocolTests(unittest.TestCase):
             actual, wire = encode_command(text, allow_write=True)
             self.assertEqual(actual, payload["T"])
             self.assertEqual(json.loads(wire), payload)
-            self.assertTrue(wire.endswith(b"\\n"))
+            self.assertTrue(wire.endswith(b"\n"))
         for invalid in ('{"T":true}', '{"T":211,"T":102}',
                         '{"T":NaN}', '{"T":-1}', '{"T":65536}',
                         '{"T":0}\\n{"T":210}', '[{"T":210}]'):

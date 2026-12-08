@@ -69,15 +69,25 @@ try:
     for stage in ('STOPPING','SETTLING','STOPPED_HOLD'):
         firmware=stage;pump(lambda:w.position.state==stage)
     assert not w.position.execution
+    # Real Resume button reaches two-stage T102 authorization, never old-goal replay.
+    w.position_panel.inputs['base'].setText('20')
+    assert w.position_panel.buttons['resume'].isEnabled()
+    w.position_panel.buttons['resume'].click()
+    pump(lambda:w.position.phase=='CONFIRM')
+    w.position.confirm(True,time.monotonic())
+    pump(lambda:w.position.phase=='IDLE' and not w.busy)
+    pump(lambda:w.position.state=='RUNNING')
+    firmware='SETTLED';pump(lambda:w.position.state=='SETTLED')
+    assert not w.position.execution
     w.grab().save('/tmp/roarm-position-move-active.png')
     commands=[json.loads(x) for x in port.writes]
-    assert sum(x['T']==102 for x in commands)==1
+    assert sum(x['T']==102 for x in commands)==2
     assert sum(x.get('cmd')==1 and x['T']==241 for x in commands)==1
     assert not any(x['T'] in (0,210,215,217) for x in commands)
     w.position.fail('simulated unknown');w.disconnect_port();pump(lambda:w.worker is None)
     assert w.position.state=='UNKNOWN'
     w.grab().save('/tmp/roarm-position-move-gui.png')
-    print('PASS Offscreen GUI: speed / two-stage MOVE / single-write ACK / live T221 / STOP stages / manual exclusion / UNKNOWN disconnect')
+    print('PASS Offscreen GUI: speed / two-stage MOVE / single-write ACK / live T221 / STOP stages / new-goal Resume to SETTLED / manual exclusion / UNKNOWN disconnect')
 finally:
     w.close()
     until=time.monotonic()+2

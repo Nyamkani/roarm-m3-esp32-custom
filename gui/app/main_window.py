@@ -23,6 +23,7 @@ from app.widgets.pose_view import PoseView
 from app.manual_control import ApprovedAction, ManualController
 from app.widgets.manual_panel import ManualPanel
 from app.position_move import PositionController, PositionRequest
+from app.protocol import is_read_query
 from app.widgets.position_panel import PositionPanel
 
 
@@ -61,6 +62,7 @@ class MainWindow(QMainWindow):
         self.registers = RegisterPanel()
         self.servo.layout().addWidget(self.registers)
         self.registers.read_requested.connect(self.start_register_read)
+        self.registers.read_all_requested.connect(lambda: self.start_register_read(0))
         self.registers.refresh_requested.connect(self.reconcile_status)
         self.pose = PoseView()
         self.tracking = TrackingPanel()
@@ -168,6 +170,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def disconnect_port(self) -> None:
+        if self.raw_confirmation is not None:
+            self.raw_confirmation.reject()
         self.registers.model.stop("연결이 끊어져 이전 결과를 보존했습니다.")
         self.control.connection(False, time.monotonic())
         self.position.connection(False)
@@ -198,6 +202,8 @@ class MainWindow(QMainWindow):
         self.connection.status.setText(message)
         self.log.append("CONNECTION", message)
         if not self.connected:
+            if self.raw_confirmation is not None:
+                self.raw_confirmation.reject()
             self.registers.model.stop("연결이 끊어져 이전 결과를 보존했습니다.")
             self.stop_diagnostics()
             self.status.reset("연결 해제")
@@ -214,25 +220,34 @@ class MainWindow(QMainWindow):
         if self.closing:
             self.close()
 
+    def raw_block_reason(self) -> str | None:
+        if not self.connected or self.worker is None:
+            return '연결되지 않았습니다'
+        if self.busy:
+            return 'UART 응답 대기 중'
+        if self.control.active or self.control.sync_phase != 'IDLE':
+            return 'Manual Control 작업/동기화 중'
+        if self.position.execution or self.position.phase != 'IDLE':
+            return 'POSITION 작업 진행 중'
+        if self.registers.model.active:
+            return 'Register Diagnostics 진행 중'
+        return None  # UNKNOWN telemetry is not ownership of a RAW operation.
+
     @Slot(str)
     def send_raw_command(self, text: str) -> None:
         """Raw console bypasses GUI command allowlists, not firmware constraints."""
         try:
             command, wire = encode_command(text, allow_write=True)
-            payload = json.loads(wire)
-            read_only = (command in (211,219,220,221,222,229,230,232) and
-                         set(payload).issubset({'T','seq','run','record_type'})) or (
-                         command in (240,241) and len(payload) == 1) or (
-                         command == 233 and 'id' not in payload)
+            read_only = is_read_query(text)
             if read_only:
                 self.send_command(text)
                 return
             if self.raw_confirmation is not None:
                 raise ValueError("다른 RAW 명령 확인 중")
-            if not self.connected or self.busy or self.control.active or self.position.reserved:
-                raise ValueError("RAW 쓰기 전 통신/수동제어/POSITION 작업을 마쳐야 합니다")
+            if self.raw_block_reason():
+                raise ValueError(self.raw_block_reason())
             box = QMessageBox(QMessageBox.Icon.Warning, "RAW 쓰기 명령",
-                f"T{command} 쓰기 명령을 전송합니다. GUI는 목표/토크 안전을 검증하지 않습니다.\\n"
+                f"T{command} 쓰기 명령을 전송합니다. GUI는 목표/토크 안전을 검증하지 않습니다.\n"
                 "펌웨어가 최종 허가하며, ACK는 완료가 아닙니다. 진행하시겠습니까?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
             box.setDefaultButton(QMessageBox.StandardButton.No)
@@ -242,6 +257,7 @@ class MainWindow(QMainWindow):
                 if result == QMessageBox.StandardButton.Yes:
                     if self.send_command(text, raw_write=True):
                         self.control.status_at = None
+                        self.control.park_verified = False
                         self.position.fail('RAW 쓰기 후 상태 불확실 — Position Refresh 필요')
                         self.position.cache.clear()
                 box.deleteLater()
@@ -255,7 +271,7 @@ class MainWindow(QMainWindow):
     def send_command(self, text: str, internal: bool = False, best_effort: bool = False,
                      raw_write: bool = False) -> bool:
         try:
-            command, wire = encode_command(text, register_access=internal, allow_write=raw_write)
+            command, wire = encode_command(text, register_access=internal or is_read_query(text), allow_write=raw_write)
             if not self.connected or self.worker is None:
                 raise ValueError("연결되지 않았습니다")
             if self.busy:
@@ -269,7 +285,10 @@ class MainWindow(QMainWindow):
             if time.monotonic() < self.send_not_before:
                 raise ValueError("요청 최소 간격 200 ms; 잠시 후 조회하세요")
             canonical = wire.decode().strip()
-            if not self.worker.submit(canonical):
+            if raw_write and self.raw_block_reason():
+                raise ValueError(self.raw_block_reason())
+            submitted = self.worker.submit_raw(canonical) if raw_write else self.worker.submit(canonical)
+            if not submitted:
                 raise ValueError("통신 Worker가 요청을 받을 수 없습니다")
             self.busy = True
             if command == 232:
@@ -387,7 +406,7 @@ class MainWindow(QMainWindow):
             self.position_panel.confirm(self.position)
         if self.control.phase == "CONFIRM":
             self.manual.confirm(self.control.name)
-        if not self.connected or self.busy:
+        if not self.connected or self.busy or self.raw_confirmation is not None:
             return
         if now < self.send_not_before:
             return
@@ -448,9 +467,14 @@ class MainWindow(QMainWindow):
     @Slot(int)
     def start_register_read(self, servo_id: int) -> None:
         try:
+            if self.raw_confirmation is not None:
+                raise ValueError("RAW 승인 대기 중")
             if self.position.reserved:
                 raise ValueError('POSITION 작업/UNKNOWN 중 Register Read 차단')
-            self.registers.model.start(servo_id, self.control, time.monotonic())
+            if servo_id == 0:
+                self.registers.model.start_all(self.control, time.monotonic())
+            else:
+                self.registers.model.start(servo_id, self.control, time.monotonic())
         except ValueError as exc:
             self.registers.model.message = str(exc)
         self.registers.refresh(self.control, time.monotonic())
@@ -482,6 +506,8 @@ class MainWindow(QMainWindow):
         try:
             if not self.connected:
                 raise ValueError("Connection lost")
+            if self.raw_confirmation is not None:
+                raise ValueError("RAW 승인 대기 중")
             if self.position.reserved:
                 raise ValueError('POSITION 작업/UNKNOWN: 펌웨어 상태 재동기화 필요')
             # The action context reserves priority immediately. busy belongs to
@@ -544,6 +570,8 @@ class MainWindow(QMainWindow):
     def start_position(self, kind: str) -> None:
         now = time.monotonic()
         try:
+            if self.raw_confirmation is not None:
+                raise ValueError('RAW 승인 대기 중')
             if kind == 'load':
                 values = self.position.load_feedback(now)
                 for field, value in zip(self.position_panel.inputs.values(), values):
@@ -557,7 +585,12 @@ class MainWindow(QMainWindow):
                     raise ValueError('Resume은 STOPPED_HOLD에서만 가능; 새 T102 목표 필요')
                 request_kind = 'move' if kind == 'resume' else kind
                 values = self.position_panel.values() if request_kind == 'move' else (self.position_panel.speed.value(),) if request_kind == 'speed' else ()
-                self.position.start(request_kind, values, self.control, now)
+                single = self.position_panel.single_joint.currentData() if request_kind == 'move' else None
+                if single is not None:
+                    values = self.position.single_target(single, values[single], now)
+                    for field, value in zip(self.position_panel.inputs.values(), values):
+                        field.setText(format(value, '.12g'))
+                self.position.start(request_kind, values, self.control, now, resume=kind=='resume', single_joint=single)
             self.log.append('POSITION_REQUEST', kind + ' / ' + self.position.message)
         except ValueError as exc:
             self.position.message = '접수 거부: ' + str(exc)

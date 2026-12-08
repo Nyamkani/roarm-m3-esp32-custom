@@ -96,6 +96,9 @@ class PositionController:
         self.deadline = 0.0
         self.next_due = 0.0
         self.poll_index = 0
+        self.last_target: tuple[int, ...] | None = None
+        self.resume = False
+        self.single_joint: int | None = None
         self.seen_progress = False
         self.ack_at: float | None = None
 
@@ -146,13 +149,18 @@ class PositionController:
         if kind == 'move' and self.state == 'ACCEPTED': return '이전 MOVE 실행 확인 대기'
         return None
 
-    def start(self, kind: str, values: tuple, control: Any, now: float) -> None:
+    def start(self, kind: str, values: tuple, control: Any, now: float, *, resume: bool = False, single_joint: int | None = None) -> None:
         if self.phase != 'IDLE': raise ValueError('이전 POSITION 요청 처리 중')
         reason = self.allowed(kind, control, now)
         if reason: raise ValueError(reason)
         PositionRequest(kind, now+1, values).encode(now)
+        if resume:
+            if self.state != 'STOPPED_HOLD': raise ValueError('Resume requires STOPPED_HOLD')
+            if self.last_target == self.raw_target(values):
+                raise ValueError('중단된 목표와 같은 T102는 Resume할 수 없습니다; 새 목표를 입력하세요')
+        self.resume, self.single_joint = resume, single_joint
         self.kind, self.values = kind, values
-        self.phase, self.queue = 'PRECHECK', [211,240,241]
+        self.phase, self.queue = 'PRECHECK', [211,240,241] + ([221] if single_joint is not None else [])
         self.deadline = now+30
         self.message = '접수 / 승인 전 새 T211/T240/T241 조회 대기'
 
@@ -167,7 +175,7 @@ class PositionController:
         if self.phase != 'CONFIRM': return
         if not yes:
             self.phase = 'IDLE'; self.message = 'CANCELLED — 명령 미전송'; return
-        self.phase, self.queue = 'VERIFY', [211,240,241]
+        self.phase, self.queue = 'VERIFY', [211,240,241] + ([221] if self.single_joint is not None else [])
         self.deadline = now+10
         self.message = '승인 후 새 상태 재검증'
 
@@ -179,6 +187,12 @@ class PositionController:
             t = self.queue.pop(0); self.waiting = t
             return t if t == 211 else PositionRequest('query'+str(t), now+1)
         if self.phase == 'SEND':
+            if self.single_joint is not None:
+                try: self.check_single_target(now)
+                except ValueError as exc:
+                    self.phase='IDLE'; self.message='전송 취소: '+str(exc); return None
+            if self.resume and self.state != 'STOPPED_HOLD':
+                self.phase='IDLE'; self.message='Resume 상태 변경; 전송 취소'; return None
             reason = self.allowed(self.kind, control, now)
             if (reason or control.status_at is None or now-control.status_at >= 1 or
                     any(not self.fresh(t,now) or now-self.cache[t][1]>=1 for t in (240,241))):
@@ -204,6 +218,7 @@ class PositionController:
             return
         if self.kind == 'speed':
             self.message='속도 설정 완료 (RAM only)'; return
+        if self.kind == 'move': self.last_target = self.raw_target(self.values)
         self.execution=True; self.ack_at=now; self.seen_progress=self.kind=='stop'
         self.state = 'ACCEPTED' if self.kind=='move' else 'STOP_REQUESTED'
         self.message='ACK_ACCEPTED — 실제 완료 아님'
@@ -250,9 +265,40 @@ class PositionController:
                 self.seen_progress=self.execution; self.ack_at=None
                 self.phase='IDLE'; self.message='펌웨어 재동기화 완료; 이전 명령 재실행 없음'; return
             reason=self.allowed(self.kind,control,now)
+            if self.resume and self.state != 'STOPPED_HOLD': reason='Resume 상태 변경; 취소'
+            if self.single_joint is not None:
+                try: self.check_single_target(now)
+                except ValueError as exc: reason=str(exc)
             if reason:
                 self.phase='IDLE'; self.message='상태 변경으로 취소: '+reason; return
             self.phase='CONFIRM' if self.phase=='PRECHECK' else 'SEND'
+
+    @staticmethod
+    def raw_target(values: tuple) -> tuple[int, ...]:
+        payload = target_payload(values)
+        return to_servo_positions(JointAngles(*(payload[n] for n in NAMES)))
+
+    def single_target(self, index: int, value: float, now: float) -> tuple[float, ...]:
+        if type(index) is not int or not 0 <= index < 6: raise ValueError('Invalid joint selection')
+        values = list(self.load_feedback(now))
+        values[index] = value
+        result = tuple(values)
+        self._check_held_joints(result, index, now)
+        return result
+
+    def _check_held_joints(self, values: tuple, index: int, now: float) -> None:
+        self.load_feedback(now)  # freshness, mapping and range, no clipping
+        data = self.feedback[0]
+        if any(abs(v)>50 for v in data['velocities']): raise ValueError('단일 관절 기준 피드백이 움직이는 중입니다')
+        raw = self.raw_target(values)
+        actual = data['positions']
+        if abs(actual[1]+actual[2]-4094)>10: raise ValueError('Shoulder 시작 coupling 범위 초과')
+        selected = ({0}, {1,2}, {3}, {4}, {5}, {6})[index]
+        if any(abs(raw[i]-actual[i])>2 for i in range(7) if i not in selected):
+            raise ValueError('유지 관절 목표가 현재 T221과 2 counts 초과; 자동 보정하지 않습니다')
+
+    def check_single_target(self, now: float) -> None:
+        self._check_held_joints(self.values, self.single_joint, now)
 
     def load_feedback(self, now: float) -> tuple[float, ...]:
         if not self.connected or self.feedback is None: raise ValueError('유효 T221 미수신')

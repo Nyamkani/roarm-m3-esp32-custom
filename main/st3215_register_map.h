@@ -18,10 +18,28 @@ inline constexpr Register REGISTERS[] = {
     // SRAM feedback: driver reads 56/69; vendor ST table confirms 60/62/65.
     {"present_position",56,2,false}, {"present_current",69,2,false},
     {"present_load",60,2,false}, {"present_voltage",62,1,false},
-    {"servo_status",65,1,false}
+    {"servo_status",65,1,false},
+    {"position_offset_raw",31,2,true}, {"eeprom_lock",55,1,false}
 };
 inline constexpr size_t REGISTER_COUNT = sizeof(REGISTERS)/sizeof(REGISTERS[0]);
+inline constexpr size_t POSITION_OFFSET_INDEX = REGISTER_COUNT - 2;
+static_assert(REGISTERS[POSITION_OFFSET_INDEX].address == 31);
+struct PositionOffset {
+    int value;
+    bool valid;
+    const char* encoding;
+};
+// Documented ST table encoding, NOT Present Position/Speed sign-magnitude.
+// Extended values are decoded for diagnostics, not certified for this servo version.
+inline PositionOffset DecodePositionOffset(uint16_t raw) {
+    if (raw > 8191) return {0, false, "INVALID_ENCODING"};
+    if (raw < 2048) return {int(raw), true, "STANDARD"};
+    if (raw < 4096) return {-int(raw - 2048), true, "STANDARD"};
+    if (raw < 6144) return {int(raw - 2048), true, "EXTENDED_UNVERIFIED"};
+    return {-int(raw - 4096), true, "EXTENDED_UNVERIFIED"};
+}
 inline bool Allowed(uint8_t address, size_t size) {
+    if (address == 58 && size == 2) return true; // Present Speed, calibration snapshot READ only.
     for (const auto& r : REGISTERS) if (r.address == address && r.size == size) return true;
     return false;
 }

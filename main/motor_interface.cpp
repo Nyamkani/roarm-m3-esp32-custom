@@ -49,6 +49,7 @@ esp_err_t MotorInterface::Initialize(
 
 const char* MotorInterface::GetApplicationReadyReason() const
 {
+    if (IsHardwareCalibrationBlocked()) return "HARDWARE_CALIBRATION_MAINTENANCE";
     // ServoTask publishes only a conservative oldest-feedback timestamp. No
     // additional consumer is introduced on the single-consumer TripleSnapshot.
     const uint32_t stamp=application_feedback_ms_.load();
@@ -60,10 +61,10 @@ const char* MotorInterface::GetApplicationReadyReason() const
         servo_request_.load()!=ServoRequest::NONE});
 }
 
-void MotorInterface::RequestServoOn() { servo_request_.store(ServoRequest::ON); }
+void MotorInterface::RequestServoOn() { if (IsHardwareCalibrationBlocked()) return; servo_request_.store(ServoRequest::ON); }
 void MotorInterface::RequestServoOff() { servo_request_.store(ServoRequest::OFF); }
-void MotorInterface::RequestServoPark() { servo_request_.store(ServoRequest::PARK); }
-void MotorInterface::RequestServoHome() { servo_request_.store(ServoRequest::HOME); }
+void MotorInterface::RequestServoPark() { if (IsHardwareCalibrationBlocked()) return; servo_request_.store(ServoRequest::PARK); }
+void MotorInterface::RequestServoHome() { if (IsHardwareCalibrationBlocked()) return; servo_request_.store(ServoRequest::HOME); }
 
 bool MotorInterface::RequestErrorRecovery()
 {
@@ -77,6 +78,7 @@ bool MotorInterface::RequestErrorRecovery()
 
 bool MotorInterface::RequestServoHomeScoped(HomeScope scope)
 {
+    if (IsHardwareCalibrationBlocked()) return false;
 #if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION && MOTOR_HOME_EXECUTION_ENABLE && MOTOR_TORQUE_WRITE_ENABLE && MOTOR_POSITION_OUTPUT_ENABLE
     if (GetState() != MotorInterfaceState::ARMED ||
         (scope == HomeScope::FULL && !MOTOR_HOME_ALLOW_FULL_EXECUTION))
@@ -1054,6 +1056,9 @@ void MotorInterface::EnterState(MotorInterfaceState state)
             park_goal_busy_ = false;
             park_torque_verified_ = 0;
             park_seed_pending_ = false;
+            park_completed_stages_ = 0;
+            park_first_tx_logged_ = false;
+            park_stall_.Reset();
             park_last_goal_us_ = 0;
             output_inhibit_ = true;
             park_phase_ = ParkPhase::PREPARE;
@@ -1133,6 +1138,7 @@ void MotorInterface::EnterCommState(MotorCommState state)
     // Only on transition: avoid restarting the receive/recovery timers per poll.
     if (state == MotorCommState::RX_RECOVERY)
     {
+        rx_cleanup_only_ = false; // All existing recovery entries are failures by default.
         rx_recovery_start_us_ = esp_timer_get_time();
         output_inhibit_ = true;
     }
@@ -1144,10 +1150,101 @@ void MotorInterface::ExitCommState(MotorCommState state)
         ResetReceive();
 }
 
+const char* MotorInterface::RequestHardwareCalibration(uint8_t id, bool approved, uint32_t& sequence)
+{
+    sequence = 0;
+    if (!hardware_calibration::MaintenanceImage) return "TEST_DISABLED";
+    if (!approved || !hardware_calibration::ValidID(id)) return "REJECTED";
+    if (GetState() != MotorInterfaceState::DISARMED || !IsTorqueOffVerified()) return "NOT_ALLOWED";
+    if (hardware_calibration_consumed_.load()) return "ALREADY_ATTEMPTED";
+    if (register_diagnostic_busy_.load() || IsPositionMoveBusy() || servo_request_.load() != ServoRequest::NONE)
+        return "BUSY";
+    bool expected = false;
+    if (!hardware_calibration_busy_.compare_exchange_strong(expected, true)) return "BUSY";
+    hardware_calibration::Snapshot pending{};
+    pending.id = id; pending.sequence = sequence = ++hardware_calibration_sequence_;
+    pending.status = "ACCEPTED"; pending.active = true; pending.requested_us = esp_timer_get_time();
+    hardware_calibration_snapshot_.Write(pending);
+    hardware_calibration_request_.store(id);
+    return "ACCEPTED";
+}
+
+bool MotorInterface::ProcessHardwareCalibration()
+{
+    if (!hardware_calibration_busy_.load()) return false;
+    // CommandTask reserves busy before publishing Snapshot/mailbox. Do not poll
+    // an old Trial or read a half-published request during that small interval.
+    if (!hardware_calibration_request_.load() && !hardware_calibration_trial_.Active()) return false;
+    const auto now = esp_timer_get_time();
+    auto pending = GetHardwareCalibration();
+    hardware_calibration::Admission d{};
+    d.valid=true; d.motor_state=static_cast<int>(state_);
+    d.torque_off_verified=torque_off_verified_; d.comm_state=static_cast<int>(comm_state_);
+    d.current_motor_index=current_motor_index_; d.parameter_result=static_cast<int>(parameter_fsm_.GetResult());
+    d.register_diagnostic_busy=register_diagnostic_busy_.load();
+    d.servo_request=static_cast<int>(servo_request_.load()); d.arm_preview_pending=arm_preview_pending_;
+    d.trial_active=hardware_calibration_trial_.Active(); d.trial_consumed=hardware_calibration_trial_.Consumed();
+    pending.admission=d; pending.evaluated_us=now;
+    const char* rejection = nullptr;
+    if (state_ != MotorInterfaceState::DISARMED) rejection="STATE_CHANGED";
+    else if (!d.torque_off_verified) rejection="TORQUE_OFF_NOT_VERIFIED";
+    else if (d.servo_request != static_cast<int>(ServoRequest::NONE)) rejection="CONTROL_REQUEST_PENDING";
+    else if (d.arm_preview_pending) rejection="ARM_PREVIEW_PENDING";
+    const bool allowed = rejection == nullptr;
+    // load, not exchange: keep the approved mailbox until ownership is acquired.
+    const auto id = hardware_calibration_request_.load();
+    if (id) {
+        if (!rejection && d.register_diagnostic_busy) rejection="REGISTER_DIAGNOSTIC_BUSY";
+        if (!rejection && parameter_fsm_.GetResult()==ST3215ParameterFSM::Result::BUSY) rejection="PARAMETER_BUSY";
+        if (!rejection && (d.trial_active || d.trial_consumed)) rejection="TRIAL_STATE_INVALID";
+        if (!rejection && now-pending.requested_us >= hardware_calibration::UART_ACQUIRE_TIMEOUT_US)
+            rejection="UART_ACQUIRE_TIMEOUT";
+        if (!rejection && comm_state_ != MotorCommState::IDLE) {
+            pending.status="WAIT_UART"; pending.reason="COMM_NOT_IDLE";
+            hardware_calibration_snapshot_.Write(pending);
+            // Fall through to StateDisarmed: it must finish the existing READ/recovery.
+            // ProcessCommunicationFSM returns on IDLE; next iteration checks us first.
+            return false;
+        }
+        if (!rejection && !hardware_calibration_trial_.Begin(id,pending.sequence,now,true,allowed))
+            rejection="TRIAL_STATE_INVALID";
+        if (rejection) {
+            pending.active=false; pending.status="REJECTED"; pending.reason=rejection; pending.completed_us=now;
+            hardware_calibration_snapshot_.Write(pending);
+            hardware_calibration_request_.store(0); hardware_calibration_busy_.store(false);
+            return false;
+        }
+        hardware_calibration_request_.store(0);
+        pending.uart_acquired_us=now; pending.execution_started_us=now;
+    }
+    hardware_calibration_trial_.Poll(parameter_fsm_, now, allowed);
+    auto result = hardware_calibration_trial_.Get();
+    // Trial timeout starts at Begin; public request time remains the original ACK time.
+    result.requested_us=pending.requested_us;
+    result.uart_acquired_us=pending.uart_acquired_us;
+    result.execution_started_us=pending.execution_started_us;
+    result.evaluated_us=now; result.admission=d;
+    hardware_calibration_snapshot_.Write(result);
+    hardware_calibration_consumed_.store(hardware_calibration_trial_.Consumed());
+    if (!result.active) {
+        if (result.write.tx_attempted) {
+            // Prior torque verification no longer describes this changed coordinate system.
+            torque_off_verified_ = false; torque_off_public_.store(false);
+        }
+        ChangeCommState(MotorCommState::RX_RECOVERY); // drain late replies before normal READ traffic
+        // Only positively verified completion is a normal ownership return.
+        // Failed/uncertain transactions retain the existing error recovery policy.
+        rx_cleanup_only_ = std::strcmp(result.status, "POST_VERIFIED") == 0;
+        hardware_calibration_busy_.store(false);
+    }
+    return true; // exclusive ParameterFSM ownership; no other UART work this iteration
+}
+
 servo_diagnostics::Status MotorInterface::RequestRegisterDiagnostics(uint8_t id, uint32_t& sequence)
 {
     using servo_diagnostics::Status;
     sequence = 0;
+    if (hardware_calibration_busy_.load()) return Status::BUSY;
     if (id < 11 || id > 17) return Status::NOT_ALLOWED;
     const auto state = GetState();
     if (state == MotorInterfaceState::HOMING || state == MotorInterfaceState::PARKING)
@@ -1218,6 +1315,7 @@ bool MotorInterface::ProcessRegisterDiagnostics()
 
 void MotorInterface::ProcessInterfaceFSM()
 {
+    if (ProcessHardwareCalibration()) return;
     if (ProcessRegisterDiagnostics()) return;
     switch (state_)
     {
@@ -1368,6 +1466,7 @@ void MotorInterface::StateDisarmed()
         }
         else if (req == ServoRequest::ON)
         {
+            if (IsHardwareCalibrationBlocked()) return;
 #if MOTOR_TORQUE_WRITE_ENABLE
 #if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION
             if (torque_off_verified_)
@@ -1536,17 +1635,65 @@ void MotorInterface::StateArming()
 #endif
 }
 
+bool MotorInterface::UpdateParkStallCompensation(int64_t now_us)
+{
+#if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION
+    if (park_stage_ != 1) return true;
+    const int32_t target = ParkStageGoal(3);
+    const auto& fb = cycle_feedback_.motors[3];
+    const bool corridor = MOTOR_PARK_STALL_COMPENSATION_RANGE_VERIFIED &&
+        home_safety::CheckRawJointLimit(3, target - park_stall::OFFSET) &&
+        home_safety::CheckRawJointLimit(3, target + park_stall::OFFSET);
+    const auto event = park_stall_.Update(target, park_command_.motors[3].target_position,
+        fb.position, fb.velocity, fb.timestamp_us, now_us,
+        ValidateFeedback(cycle_feedback_, now_us), corridor);
+    // Sparse transition/failure diagnostics complement T232's existing
+    // position/velocity/TX/feedback fields; final_goal keeps its original meaning.
+    if (event != park_stall::Event::NONE) {
+        ESP_LOGW(TAG, "PARK ID14 compensation event=%u phase=%s used=%u "
+            "stage_goal=%ld boost_goal=%d phase_elapsed_us=%lld reason=%s "
+            "actual=%d velocity=%d feedback_us=%lld age_us=%lld",
+            static_cast<unsigned>(event), park_stall_.Phase(),
+            static_cast<unsigned>(park_stall_.Used()), static_cast<long>(target),
+            park_stall_.BoostGoal(), static_cast<long long>(park_stall_.PhaseElapsedUs(now_us)),
+            park_stall_.Reason(), static_cast<int>(fb.position), static_cast<int>(fb.velocity),
+            static_cast<long long>(fb.timestamp_us), static_cast<long long>(now_us - fb.timestamp_us));
+    }
+    if (event == park_stall::Event::FAILED) {
+        ESP_LOGE(TAG, "PARK ID14 compensation failed: %s", park_stall_.Reason());
+        EnterError(); return false;
+    }
+    if (event == park_stall::Event::BLOCKED)
+        ESP_LOGW(TAG, "PARK ID14 stall detected; compensation blocked: unverified target +/-5 corridor (target=%ld)", static_cast<long>(target));
+    if (event == park_stall::Event::BOOST || event == park_stall::Event::RESTORE) {
+        ResetPositionSettlement();
+        ESP_LOGW(TAG, "PARK ID14 compensation %s goal=%d actual=%d; original=%ld",
+            event == park_stall::Event::BOOST ? "BOOST" : "RESTORE",
+            park_stall_.Goal(target), static_cast<int>(fb.position), static_cast<long>(target));
+    }
+#else
+    (void)now_us;
+#endif
+    return true;
+}
+
+int16_t MotorInterface::ParkStageGoal(size_t index) const
+{
+    return park_stage_ == 1 && index == 3 ? PARK_ELBOW_INTERMEDIATE : PARK_GOALS[index];
+}
+
 bool MotorInterface::IsParkStageServo(size_t index) const
 {
     // Move in stages rather than sweeping all joints together:
-    // base + driving shoulder, then wrist, roll, gripper, and elbow last.
+    // base + paired shoulder, elbow clearance, wrist, roll, gripper, elbow final.
     switch (park_stage_)
     {
         case 0: return index == 0 || index == 1 || index == 2;
-        case 1: return index == 4;
-        case 2: return index == 5;
-        case 3: return index == 6;
-        case 4: return index == 3;
+        case 1: return index == 3;
+        case 2: return index == 4;
+        case 3: return index == 5;
+        case 4: return index == 6;
+        case 5: return index == 3;
         default: return false;
     }
 }
@@ -1827,6 +1974,9 @@ void MotorInterface::StateParking()
             for (size_t i = 0; i < MOTOR_COUNT; ++i)
                 park_command_.motors[i].target_position =
                     preflight.motors[i].position;
+            ESP_LOGI(TAG, "PARK entry ID14 HOLD=%d feedback_timestamp_us=%lld; not a motion inhibit",
+                     static_cast<int>(park_command_.motors[3].target_position),
+                     static_cast<long long>(preflight.motors[3].timestamp_us));
             park_seed_pending_ = true;
             park_command_initialized_ = true;
         }
@@ -1836,12 +1986,19 @@ void MotorInterface::StateParking()
     }
     if (park_phase_ == ParkPhase::MOVE)
     {
+        // Stage 4 observes ID15/16/17 together. Stage 2/3 history is required
+        // independently of that fresh 200ms window; Reset must not erase history.
         if (position_settled_ && ValidateFeedback(cycle_feedback_, esp_timer_get_time()) &&
-            comm_state_ == MotorCommState::IDLE)
+            comm_state_ == MotorCommState::IDLE &&
+            (park_stage_ != 4 || (park_completed_stages_ & 0x0cu) == 0x0cu))
         {
+            park_completed_stages_ |= static_cast<uint8_t>(1u << park_stage_);
+            ESP_LOGI(TAG, "PARK stage=%u settled history=0x%02x%s",
+                     static_cast<unsigned>(park_stage_), static_cast<unsigned>(park_completed_stages_),
+                     park_stage_ == 4 ? " ID15/16/17 jointly stable; ID14 final ramp permitted" : "");
             park_stable_count_ = 0;
             ResetPositionSettlement();
-            if (park_stage_ < 4)
+            if (park_stage_ < 5)
             {
                 ++park_stage_;
                 return;
@@ -2407,6 +2564,7 @@ void MotorInterface::ProcessCommunicationFSM()
 #if MOTOR_PERF_LOG_ENABLE
             ++perf_.cycle_timeout_count;
 #endif
+            CaptureErrorContext("COMM_WATCHDOG", ESP_ERR_TIMEOUT);
             ChangeCommState(MotorCommState::RX_RECOVERY);
             return;
         }
@@ -2513,6 +2671,7 @@ void MotorInterface::CommSendRequest()
 
     if (ret != ESP_OK)
     {
+        CaptureErrorContext("FEEDBACK_REQUEST_FAILED", ret);
         HandleCommunicationFailure();
         return;
     }
@@ -2521,6 +2680,7 @@ void MotorInterface::CommSendRequest()
 
     if (ret != ESP_OK)
     {
+        CaptureErrorContext("FEEDBACK_REQUEST_FAILED", ret);
         HandleCommunicationFailure();
         return;
     }
@@ -2535,6 +2695,7 @@ void MotorInterface::CommSendRequest()
     {
         // TX may still be active after a timeout.
         // Do not start another request blindly.
+        CaptureErrorContext("FEEDBACK_TX_FAILED", ret);
         EnterError();
         return;
     }
@@ -2558,6 +2719,7 @@ void MotorInterface::CommWaitResponse()
 
     if (result != ServoReceiveStatus::COMPLETE)
     {
+        CaptureErrorContext("FEEDBACK_RESPONSE_INVALID_OR_TIMEOUT");
         ChangeCommState(MotorCommState::RX_RECOVERY);
         return;
     }
@@ -2572,6 +2734,7 @@ void MotorInterface::CommWaitResponse()
 
     if (ret != ESP_OK)
     {
+        CaptureErrorContext("FEEDBACK_DECODE_FAILED", ret);
         ChangeCommState(MotorCommState::RX_RECOVERY);
         return;
     }
@@ -2759,11 +2922,18 @@ void MotorInterface::CommProcess()
         {
             last_shoulder_log_us = now_us;
             ESP_LOGI(TAG,
-                "PARK shoulder dual: id12=%d id13=%d sum_error=%ld stage=%u",
+                "PARK shoulder dual: id12=%d id13=%d sum_error=%ld stage=%u "
+                "ID14 goal=%d actual=%d hold_error=%ld pre_stage_displacement=%u",
                 static_cast<int>(cycle_feedback_.motors[1].position),
                 static_cast<int>(cycle_feedback_.motors[2].position),
                 static_cast<long>(shoulder_sum - 4094),
-                static_cast<unsigned>(park_stage_));
+                static_cast<unsigned>(park_stage_),
+                static_cast<int>(park_command_.motors[3].target_position),
+                static_cast<int>(cycle_feedback_.motors[3].position),
+                static_cast<long>(park_command_.motors[3].target_position - cycle_feedback_.motors[3].position),
+                static_cast<unsigned>(!IsParkStageServo(3) &&
+                    std::abs(park_command_.motors[3].target_position - cycle_feedback_.motors[3].position) >
+                        position_settlement::SETTLE_POSITION_DELTA));
         }
         for (size_t i = 0; i < MOTOR_COUNT; ++i)
         {
@@ -2802,6 +2972,7 @@ void MotorInterface::CommProcess()
             park_seed_pending_ = false;
             park_last_goal_us_ = now_us;
         }
+        if (!UpdateParkStallCompensation(now_us)) return;
         if (now_us - park_last_goal_us_ >= PARK_GOAL_PERIOD_US)
         {
             park_last_goal_us_ = now_us;
@@ -2810,7 +2981,7 @@ void MotorInterface::CommProcess()
                 if (i == 1 || i == 2 || PARK_GOALS[i] < 0 || !IsParkStageServo(i)) continue; // common shoulder path below
                 const int32_t last = park_command_.motors[i].target_position;
                 const int32_t step = std::clamp(
-                    static_cast<int32_t>(PARK_GOALS[i]) - last,
+                    static_cast<int32_t>(park_stage_ == 1 && i == 3 ? park_stall_.Goal(ParkStageGoal(i)) : ParkStageGoal(i)) - last,
                     -HOME_PARK_STEP_COUNTS, HOME_PARK_STEP_COUNTS);
                 park_command_.motors[i].target_position =
                     static_cast<int16_t>(last + step);
@@ -3050,6 +3221,16 @@ esp_err_t MotorInterface::SendSyncPosition(
 
     const esp_err_t sent = SendRequest(tx_buffer, tx_len, pdMS_TO_TICKS(2));
     const int64_t tx_time = esp_timer_get_time();
+    if (state_ == MotorInterfaceState::PARKING && sent == ESP_OK && !park_first_tx_logged_)
+    {
+        park_first_tx_logged_ = true;
+        ESP_LOGI(TAG, "PARK first TX ID14 goal=%d timestamp_us=%lld; UART completion, not register readback",
+                 static_cast<int>(command.motors[3].target_position), static_cast<long long>(tx_time));
+    }
+#if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION
+    if (state_ == MotorInterfaceState::PARKING && park_stage_ == 1)
+        park_stall_.Transmitted(command.motors[3].target_position, sent == ESP_OK, tx_time);
+#endif
     for (size_t j = 0; j < servo_count; ++j)
     {
         const size_t i = ids[j] - 11;
@@ -3248,8 +3429,11 @@ void MotorInterface::CommComplete()
         uint8_t mask = 0;
         for (size_t i = 0; i < MOTOR_COUNT; ++i)
         {
-            if (PARK_GOALS[i] < 0 || !IsParkStageServo(i)) continue;
-            goals.motors[i].target_position = PARK_GOALS[i];
+            // Stage 4 is also the final pre-elbow gate. Reuse the SAME Observer
+            // window for all three distal joints, not old per-stage settled flags.
+            if (PARK_GOALS[i] < 0 ||
+                !(IsParkStageServo(i) || (park_stage_ == 4 && (i == 4 || i == 5)))) continue;
+            goals.motors[i].target_position = ParkStageGoal(i);
             mask |= 1u << i;
         }
         position_settled_ = EvaluatePositionSettlement(goals, mask);
@@ -3334,6 +3518,7 @@ void MotorInterface::HandleCommunicationFailure()
     if (state_ == MotorInterfaceState::ERROR)
         return;
 
+    if (!pending_error_.valid) CaptureErrorContext("FEEDBACK_OR_COMM_FAILURE");
     ChangeControlValidity(false);
 #if MOTOR_PERF_LOG_ENABLE
     ++perf_.error_count;
@@ -3361,6 +3546,34 @@ void MotorInterface::HandleCommunicationFailure()
 
     // Count this failure once.
     RecordCommunicationError();
+#if MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION
+    if (state_ == MotorInterfaceState::PARKING && park_stage_ == 1 && park_stall_.Active())
+        EnterError(); // Compensation cannot continue across a communication failure.
+#endif
+    pending_error_.valid=false;
+}
+
+void MotorInterface::CaptureErrorContext(const char* reason, esp_err_t uart_error)
+{
+    ErrorDiagnostic d{}; d.valid=true; d.reason=reason;
+    d.timestamp_us=esp_timer_get_time(); d.motor_state=static_cast<int>(state_);
+    d.comm_state=static_cast<int>(comm_state_); d.uart_error=uart_error;
+    d.parameter_result=static_cast<int>(parameter_fsm_.GetResult());
+    d.operation=static_cast<int>(GetOperationSnapshot().operation);
+    d.communication_errors=comm_error_count_;
+    size_t feedback_index=current_motor_index_;
+    if (state_==MotorInterfaceState::INIT || state_==MotorInterfaceState::READY ||
+        state_==MotorInterfaceState::ARMING || state_==MotorInterfaceState::DISARMING) {
+        // Parameter transactions use their own servo index, not the feedback cursor.
+        const auto id=parameter_fsm_.GetServoID();
+        feedback_index=(id>=11 && id<=17) ? static_cast<size_t>(id-11) : MOTOR_COUNT;
+    }
+    if (feedback_index < MOTOR_COUNT) {
+        d.servo_id=motors_[feedback_index].GetID();
+        const auto& fb=cycle_feedback_.motors[feedback_index];
+        if(fb.valid && fb.timestamp_us>0) d.feedback_age_us=d.timestamp_us-fb.timestamp_us;
+    }
+    pending_error_=d;
 }
 
 void MotorInterface::EnterError()
@@ -3369,6 +3582,10 @@ void MotorInterface::EnterError()
     if (state_ == MotorInterfaceState::ERROR)
         return;
 
+    if (!pending_error_.valid) CaptureErrorContext("FSM_ERROR");
+    pending_error_.communication_errors=comm_error_count_;
+    error_diagnostic_.Write(pending_error_);
+    pending_error_.valid=false;
     ESP_LOGE(
         TAG,
         "ENTER ERROR: motor_state=%u init_state=%u "
@@ -3441,6 +3658,7 @@ void MotorInterface::CommRxRecovery()
 
     if (ret != ESP_OK)
     {
+        CaptureErrorContext("RX_FLUSH_FAILED", ret);
         EnterError();
         return;
     }
@@ -3454,12 +3672,21 @@ void MotorInterface::CommRxRecovery()
     }
 
     // Final cleanup before returning to IDLE.
-    if (uart_flush_input(uart_num_) != ESP_OK)
+    const esp_err_t final_flush = uart_flush_input(uart_num_);
+    if (final_flush != ESP_OK)
     {
+        CaptureErrorContext("RX_FLUSH_FAILED", final_flush);
         EnterError();
         return;
     }
 
+    if (rx_cleanup_only_) {
+        // No synthetic communication failure or torque/coordinate revalidation.
+        ResetReceive(); current_motor_index_=0;
+        rx_cleanup_only_=false;
+        ChangeCommState(MotorCommState::IDLE);
+        return;
+    }
     HandleCommunicationFailure();
 }
 

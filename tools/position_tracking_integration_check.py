@@ -45,7 +45,7 @@ struct MotorInterface {
     struct Operation { MotorOperation operation; MotorOperationStatus status; };
     Operation GetOperationSnapshot() { return {operation_,status_}; }
     static constexpr int HOME_GOALS[7] = {2043,1703,-1,2927,1549,2048,2046};
-    static constexpr int PARK_GOALS[7] = {2047,1023,-1,3024,2047,2047,2047};
+    static constexpr int PARK_GOALS[7] = {2047,1023,-1,3030,2047,2047,2047};
     HomePhase home_phase_=HomePhase::MOVE_REST;
     int park_phase_=1, home_stage_=0, park_stage_=4;
     static constexpr size_t MOTOR_COUNT=7;
@@ -101,9 +101,9 @@ int main() {
     assert(m.GetPositionTracking().frozen && m.GetPositionTracking().count==2);
     MotorInterface p; p.state_=MotorInterfaceState::PARKING;
     p.operation_=MotorOperation::PARK; p.tracking_.Start();
-    p.park_command_.motors[3].target_position=3024;
+    p.park_command_.motors[3].target_position=3030;
     p.RecordPositionTracking();
-    assert(p.GetPositionTracking().sample.final_goal==3024);
+    assert(p.GetPositionTracking().sample.final_goal==3030);
     assert(p.GetPositionTracking().sample.stage==4);
     assert(p.GetPositionTracking().sample.stable_count==10);
     p.state_=MotorInterfaceState::DISARMING;
@@ -113,7 +113,7 @@ int main() {
     p.RecordPositionTracking(true,true,true);
     v=p.GetPositionTracking();
     assert(v.frozen && v.sample.terminal && v.sample.operation==1);
-    assert(v.sample.commanded_goal==3024 && v.sample.feedback_timestamp_us==95000);
+    assert(v.sample.commanded_goal==3030 && v.sample.feedback_timestamp_us==95000);
     assert(v.sample.feedback_age_us>30000); // never replace old timestamp with now
     MotorInterface missing; missing.tracking_.Start();
     missing.home_command_initialized_=false; missing.motors_[3].fb.valid=false;

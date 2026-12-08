@@ -3,11 +3,11 @@
 Artifacts stay in this worktree's build/host-move. Run after IDF configure.
 """
 from pathlib import Path
-import subprocess, sys, re, json
+import subprocess, sys, re, json, os
 sys.dont_write_bytecode=True
 from parking_sequence_check import block
 root=Path(__file__).resolve().parents[1]
-d=root/'build/host-move'; d.mkdir(parents=True,exist_ok=True)
+d=Path(os.environ.get('ROARM_HOST_MOVE_BUILD', str(root/'build/host-move'))); d.mkdir(parents=True,exist_ok=True)
 s=(root/'main/motor_interface.cpp').read_text()
 main=(root/'main/main.cpp').read_text()
 adapter=s[s.index('bool MotorInterface::SetPositionMoveSpeed('):s.index('bool MotorInterface::GetFeedbackFrame(')]
@@ -29,6 +29,7 @@ assert 'calibration_valid_.store(true)' not in s
 #include "position_move.h"
 #include "position_stop.h"
 #include "position_settlement.h"
+#include "park_stall_compensation.h"
 #include "joint_mapper.h"
 #include <atomic>
 #include <functional>
@@ -60,6 +61,8 @@ constexpr int ESP_OK=0,ESP_FAIL=-1;
 namespace tracking {enum class Reason{TX_FAILED};}
 struct MotorFeedback{};
 struct MotorInterface {
+ park_stall::Compensation park_stall_;
+ unsigned park_stage_=0;
  MotorInterfaceState state_=MotorInterfaceState::ARMED;
  std::atomic<bool> session_full_home_{false},initialization_complete_{false};
  std::atomic<uint32_t> application_feedback_ms_{0};
@@ -114,6 +117,8 @@ struct MotorInterface {
  tracking::Reason tracking_reason_{};
  int SendSyncPosition(const MotorCommandFrame&){++tx_count;return tx_result;}
  void CommSyncWrite() SYNC
+ void CaptureErrorContext(const char*){}
+ struct {bool valid=false;} pending_error_;
  void RecordCommunicationError(){}
  void HandleCommunicationFailure() FAILURE
  void ChangeState(MotorInterfaceState next) TRANSITION
@@ -138,7 +143,7 @@ struct MotorInterface {
 """.replace('EVALUATE',evaluate).replace('COMPLETION',completion).replace('FAILURE',failure).replace('TRANSITION',transition).replace('SYNC',sync))
 for file in ('arm_command_interface.cpp','arm_command_interface.h'):
  (d/file).write_text((root/'main'/file).read_text())
-handler=main[main.index('    // T241:'):main.index('    // T233:')]
+handler=main[main.index('    // T241:'):main.index('    // T242:')]
 fixture=r"""
 #include "arm_command_interface.h"
 #include "cJSON.h"
@@ -388,6 +393,14 @@ void retarget_tests(){
           <<", max per-servo increment="<<max_step<<"\n";
 }
 int main(){
+ { MotorInterface park; park.state_=MotorInterfaceState::PARKING; park.park_stage_=1;
+   park.park_stall_.Transmitted(3039,true,1);
+   for(int n=1;n<=51;++n)park.park_stall_.Update(3039,3039,3055,0,n*10000,n*10000,true,true);
+   assert(park.park_stall_.Active());
+   park.HandleCommunicationFailure();
+   assert(park.state_==MotorInterfaceState::ERROR && park.output_inhibit_);
+ }
+
  trajectory_tests();retarget_tests();deceleration_tests();stop_tests();
  using R=ArmCommandInterface::CommandResult;
  MotorInterface m;ArmCommandInterface parser(m);

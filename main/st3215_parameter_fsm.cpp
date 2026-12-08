@@ -14,7 +14,7 @@ constexpr uint8_t EEPROM_LOCK_ADDR = 55;
 bool ST3215ParameterFSM::IsWrite(Step s)
 {
     return s == Step::WRITE_UNLOCK || s == Step::WRITE_VALUE ||
-           s == Step::WRITE_LOCK;
+           s == Step::WRITE_LOCK || s == Step::CALIBRATION_WRITE;
 }
 uint8_t ST3215ParameterFSM::ReadAddress(Step s, uint8_t target)
 {
@@ -42,10 +42,34 @@ esp_err_t ST3215ParameterFSM::BeginRawRead(uint8_t id, uint8_t address, size_t s
     if (id > 0xFD || uart_ == UART_NUM_MAX) return ESP_ERR_INVALID_ARG;
     if (!servo_diagnostics::Allowed(address, size)) return ESP_ERR_NOT_SUPPORTED;
     id_ = id; address_ = address; size_ = static_cast<uint8_t>(size);
+    hardware_calibration_ = false;
     raw_read_ = true; verify_only_ = true; ++raw_sequence_;
     error_ = ESP_OK; result_ = Result::BUSY;
     Next(Step::RAW_READ);
     return ESP_OK;
+}
+
+esp_err_t ST3215ParameterFSM::BeginHardwareCalibration(uint8_t id, bool approved)
+{
+    if (!approved || id < 11 || id > 17 || id == 12 || id == 13 || uart_ == UART_NUM_MAX)
+        return ESP_ERR_INVALID_ARG;
+    if (result_ == Result::BUSY || unlock_may_have_happened_) return ESP_ERR_INVALID_STATE;
+    raw_read_ = false; hardware_calibration_ = true;
+    id_ = id; address_ = 40; size_ = 1; desired_ = {128, 0};
+    return_level_ = 1; // Always seek ACK. Missing ACK remains uncertain, never success.
+    calibration_write_ = {}; calibration_write_.id = id;
+    calibration_write_.started_us = esp_timer_get_time();
+    error_ = ESP_OK; result_ = Result::BUSY;
+    Next(Step::CALIBRATION_TORQUE_READ);
+    return ESP_OK;
+}
+
+void ST3215ParameterFSM::CancelHardwareCalibrationBeforeWrite()
+{
+    // A READ already on the wire must finish before another owner can use UART.
+    if (hardware_calibration_ && result_ == Result::BUSY &&
+        !calibration_write_.tx_attempted && io_ == IO::NOT_SENT)
+        Fail(ESP_ERR_INVALID_STATE);
 }
 
 void ST3215ParameterFSM::FinishRaw(esp_err_t error, uint16_t value)
@@ -81,6 +105,7 @@ esp_err_t ST3215ParameterFSM::Begin(uint8_t id, Register reg,
                     (static_cast<uint16_t>(data[1]) << 8)) > 1000)
         return ESP_ERR_INVALID_ARG;
 
+    hardware_calibration_ = false;
     raw_read_ = false;
     id_ = id; address_ = a; size_ = static_cast<uint8_t>(size);
     desired_ = {}; std::memcpy(desired_.data(), data, size);
@@ -151,6 +176,11 @@ void ST3215ParameterFSM::Next(Step step)
 }
 void ST3215ParameterFSM::Fail(esp_err_t error)
 {
+    if (hardware_calibration_) {
+        calibration_write_.error = error;
+        calibration_write_.completed_us = esp_timer_get_time();
+        error_ = error; result_ = Result::FAILED; return;
+    }
     if (raw_read_) { FinishRaw(error); return; }
     ESP_LOGE(TAG,
              "Parameter FSM failure id=%u reg=%u step=%u verify_only=%u "
@@ -196,11 +226,16 @@ esp_err_t ST3215ParameterFSM::SendStep()
     err = uart_flush_input(uart_);
     if (err != ESP_OK) return err;
     if (step_ == Step::WRITE_UNLOCK) unlock_may_have_happened_ = true;
+    if (step_ == Step::CALIBRATION_WRITE) calibration_write_.tx_attempted = true;
     const int written = uart_write_bytes(uart_, tx, tx_size);
     if (written < 0 || static_cast<size_t>(written) != tx_size) return ESP_FAIL;
     err = uart_wait_tx_done(uart_, pdMS_TO_TICKS(2));
     if (err != ESP_OK) return err;
 
+    if (step_ == Step::CALIBRATION_WRITE) {
+        calibration_write_.tx_complete = true;
+        calibration_write_.tx_us = esp_timer_get_time();
+    }
     expected_params_ = write ? 0 : size;
     rx_started_us_ = esp_timer_get_time();
     rx_size_ = 0; expected_rx_size_ = 0;
@@ -224,6 +259,8 @@ esp_err_t ST3215ParameterFSM::ReadReply(ST3215Response& response, bool& complete
     while (true) {
         size_t wanted = expected_rx_size_ ? expected_rx_size_ : 4;
         if (rx_size_ == wanted) {
+            if (step_ == Step::CALIBRATION_WRITE && rx_size_ >= 3)
+                calibration_write_.response_id = rx_[2];
             if (!expected_rx_size_) {
                 if (rx_[0] != 0xFF || rx_[1] != 0xFF || rx_[2] != id_ ||
                     rx_[3] != static_cast<uint8_t>(expected_params_ + 2))
@@ -248,6 +285,11 @@ esp_err_t ST3215ParameterFSM::ReadReply(ST3215Response& response, bool& complete
                          static_cast<unsigned>(id_), static_cast<unsigned>(step_),
                          esp_err_to_name(err));
                 return err;
+            }
+            if (step_ == Step::CALIBRATION_WRITE) {
+                calibration_write_.ack_received = true;
+                calibration_write_.response_id = id_;
+                calibration_write_.response_error = response.error;
             }
             if (response.error != 0)
             {
@@ -304,6 +346,14 @@ esp_err_t ST3215ParameterFSM::DrainOptionalWriteAck(bool& complete)
 void ST3215ParameterFSM::CompleteStep(const ST3215Response* response)
 {
     switch (step_) {
+    case Step::CALIBRATION_TORQUE_READ:
+        if (response->params[0] != 0) Fail(ESP_ERR_INVALID_STATE);
+        else Next(Step::CALIBRATION_WRITE);
+        break;
+    case Step::CALIBRATION_WRITE:
+        calibration_write_.completed_us = esp_timer_get_time();
+        result_ = Result::SUCCESS;
+        break;
     case Step::RAW_READ:
         FinishRaw(ESP_OK, static_cast<uint16_t>(response->params[0]) |
             (size_ == 2 ? static_cast<uint16_t>(response->params[1]) << 8 : 0));

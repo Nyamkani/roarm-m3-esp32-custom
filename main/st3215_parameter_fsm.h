@@ -38,6 +38,17 @@ public:
     esp_err_t BeginRawRead(uint8_t id, uint8_t address, size_t size);
     // Copy by value; Begin/Set/Verify never clear the last completed raw result.
     RawReadSnapshot GetRawReadSnapshot() const { return raw_snapshot_; }
+    struct CalibrationWriteSnapshot {
+        uint8_t id = 0, response_id = 0, response_error = 0;
+        bool tx_attempted = false, tx_complete = false, ack_received = false;
+        int64_t started_us = 0, tx_us = 0, completed_us = 0;
+        esp_err_t error = ESP_OK;
+    };
+    // Maintenance-only one-shot WRITE 40=128, preceded by an actual torque READ.
+    // Never unlocks EEPROM, retries WRITE, or claims coordinate calibration success.
+    esp_err_t BeginHardwareCalibration(uint8_t id, bool explicitly_approved);
+    void CancelHardwareCalibrationBeforeWrite();
+    CalibrationWriteSnapshot GetCalibrationWriteSnapshot() const { return calibration_write_; }
     ST3215ParameterFSM() = default;
     void SetPort(uart_port_t uart) { uart_ = uart; }
 
@@ -64,7 +75,7 @@ private:
     enum class Step : uint8_t {
         READ_RETURN_LEVEL, READ_CURRENT, READ_TORQUE,
         WRITE_UNLOCK, READ_UNLOCK, WRITE_VALUE, READ_VALUE,
-        WRITE_LOCK, READ_LOCK, RAW_READ, DONE
+        WRITE_LOCK, READ_LOCK, RAW_READ, CALIBRATION_TORQUE_READ, CALIBRATION_WRITE, DONE
     };
     enum class IO : uint8_t { NOT_SENT, WAIT_REPLY, DRAIN_OPTIONAL_WRITE_ACK };
 
@@ -78,6 +89,8 @@ private:
     static uint8_t ReadAddress(Step step, uint8_t target);
     static uint8_t ReadSize(Step step, uint8_t target_size);
 
+    bool hardware_calibration_ = false;
+    CalibrationWriteSnapshot calibration_write_{};
     bool raw_read_ = false;
     uint32_t raw_sequence_ = 0;
     RawReadSnapshot raw_snapshot_{};

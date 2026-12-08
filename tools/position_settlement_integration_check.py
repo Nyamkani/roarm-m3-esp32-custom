@@ -20,12 +20,14 @@ assert 'EvaluatePositionSettlement(hold_command_, 0x7f)' in s
 assert 'HOME_PARK_STEP_COUNTS = 5' in h
 harness=r'''
 #include "position_settlement.h"
+#include "park_stall_compensation.h"
 #include "position_tracking.h"
 #include <cassert>
 #include <cstddef>
 #include <iostream>
 #define portENTER_CRITICAL(x) ((void)0)
 #define portEXIT_CRITICAL(x) ((void)0)
+#define ESP_LOGI(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
 #define pdMS_TO_TICKS(x) (x)
 using esp_err_t=int;
@@ -53,6 +55,7 @@ static int Serialize(const ST3215Request& r,uint8_t*,size_t,size_t& n) {
 enum class MotorInterfaceState { HOMING,PARKING,ARMED };
 struct MotorCommandFrame { struct Goal { int target_position=2047; } motors[7]; };
 struct MotorInterface {
+    park_stall::Compensation park_stall_;
     enum class HomePhase { PREPARE,MOVE_BASE,MOVE_SHOULDER,MOVE_REST,SETTLE_SHOULDER };
     enum class ParkPhase { MOVE };
     static constexpr size_t MOTOR_COUNT=7;
@@ -67,6 +70,8 @@ struct MotorInterface {
     tracking::Reason tracking_reason_=tracking::Reason::NONE;
     tracking::Recorder tracking_;
     position_settlement::Observer position_settlement_;
+    bool park_first_tx_logged_=false;
+    unsigned park_stage_=0;
     bool uart_success=true, hold_possible=true, fault_hold=false, error=false;
     int SendRequest(const uint8_t*,size_t,int) { return uart_success?0:3; }
     bool TryEnterHomeFaultHoldFromSnapshot() { fault_hold=hold_possible; return hold_possible; }
@@ -98,6 +103,7 @@ int main() {
     m.state_=MotorInterfaceState::PARKING;
     cmd.motors[1].target_position=1023; cmd.motors[2].target_position=3071;
     assert(m.SendSyncPosition(cmd)==ESP_OK && (wire_mask&6)==6);
+    assert(m.park_first_tx_logged_);
     assert(wire_goal12==1023 && wire_goal13==3071); // same serialized packet
     m.state_=MotorInterfaceState::HOMING; m.home_phase_=MotorInterface::HomePhase::MOVE_SHOULDER;
     assert(m.SendSyncPosition(cmd)==ESP_OK && !(wire_mask&4));

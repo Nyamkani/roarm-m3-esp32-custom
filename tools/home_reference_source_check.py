@@ -17,10 +17,10 @@ def raw_array(name):
     found = re.search(r"\b" + re.escape(name) + r"\s*\[\s*MOTOR_COUNT\s*\]\s*=\s*\{([^}]+)\}", header)
     if found is None:
         raise AssertionError(f"{name} not declared")
-    offset = re.search(r"PARK_ELBOW_OFFSET\s*=\s*(-?\d+)", header).group(1)
+    offset = re.search(r"PARK_ELBOW_FINAL\s*=\s*(-?\d+)", header).group(1)
     with tempfile.TemporaryDirectory() as d:
         cpp = Path(d)/'constants.cpp'
-        cpp.write_text('#include <cstdint>\n#include <iostream>\nint main(){ constexpr int PARK_ELBOW_OFFSET=' + offset +
+        cpp.write_text('#include <cstdint>\n#include <iostream>\nint main(){ constexpr int PARK_ELBOW_FINAL=' + offset +
                        '; int values[]={' + found.group(1) + '}; for(auto v:values) std::cout<<v<<" ";}')
         subprocess.run(['g++', '-std=c++17', str(cpp), '-o', str(Path(d)/'constants')], check=True)
         return list(map(int, subprocess.check_output([str(Path(d)/'constants')], text=True).split()))
@@ -31,6 +31,7 @@ goals = raw_array("HOME_GOALS")
 park = raw_array("PARK_GOALS")
 assert reference == expected, (reference, expected)
 assert goals == [2043, 1703, -1, 2927, 1549, 2048, 2046], goals
+assert park == [2047,1023,3071,3030,2047,2047,2047], park
 assert park != goals, "PARK and HOME targets must differ"
 assert reference[1] + reference[2] == 4089
 assert abs(reference[1] + reference[2] - 4094) <= 64

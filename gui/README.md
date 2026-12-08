@@ -12,7 +12,7 @@ ROS/ROS2, 서버, 데이터베이스를 사용하지 않습니다. 기존 펌웨
 
 - UART **CLI** 실기에서 T102 MOVE → T241 STOPPED_HOLD → 서로 다른 목표의 T102 MOVE(SETTLED)가 확인되었습니다. 이 시험은 **GUI 실기 검증이 아닙니다**.
 - 현재 GUI에는 POSITION 패널의 관절 각도 입력, T240 속도 설정(조건: DISARMED), T241 감속 STOP, T221 현재 자세 불러오기 및 상태 조회가 이미 구현돼 있습니다. 다만 이 경로를 실제 장치에서 검증한 기록은 없습니다.
-- 일반 JSON 명령 입력은 현재 `app/protocol.py`에서 읽기 중심으로 제한되어 있으며, **모든 쓰기 명령이 허용된 것은 아닙니다**. 사용자 요청인 GUI 쓰기 제한 해제, 속도·STOP·새 목표 Resume 조작 개선은 **다음 개발 단계**입니다. 펌웨어 자체 허가 조건은 유지해야 합니다.
+- 일반 JSON 입력은 명시적 승인 후 RAW 쓰기를 허용합니다. 전용 POSITION 조작과 응답 소유권을 분리하며, 펌웨어의 상태·안전 검사는 그대로 적용됩니다. 아래 2026-12-07 GUI 통합 항목을 참고하세요.
 - T241은 물리 비상정지가 아니라 소프트웨어 감속 HOLD입니다. `STOPPED_HOLD`는 Torque OFF가 아닙니다. 동일한 중단 목표의 단순 재전송은 `INTERRUPTED_TARGET`으로 거부될 수 있으므로 재개는 새 T102 목표로 수행합니다.
 
 ## 실행
@@ -1107,8 +1107,8 @@ Manual Control / HOME / PARK / Servo OFF와 분리된 승인 경로이며 Serial
 {"T":241,"cmd":1}
 ```
 
-일반 JSON 입력창은 계속 읽기 전용입니다. T240/T241 query만 허용하며 T102,
-T240 설정, T241 cmd는 전용 typed authorization 경로에서만 송신합니다. T102는
+일반 JSON 입력창은 승인된 RAW 쓰기도 지원합니다. 전용 패널은 별도의
+typed authorization과 승인 전후 상태 조회를 유지합니다. 전용 T102는
 T 없는 정확한 ACK, T240/T241은 T 및 QUERY/CONFIGURED/ACCEPTED 상태를 검증합니다.
 잘못된/지연 ACK, Timeout, 연결 해제에서 재전송하지 않습니다. STOP도 진행 중인
 UART 요청 응답을 기다리며 중간 취소나 두 번째 포트로 우회하지 않습니다.
@@ -1181,3 +1181,83 @@ GUI에는 bypass를 켜는 제어 기능이 없으며, 개발용 우회를 정�
 Bypass는 물리적으로 보정된 기구임을 보증하지 않습니다. 이번 변경에서는
 `MOTOR_POSITION_MOVE_OUTPUT_ENABLE=0`, `MOTOR_POSITION_STOP_OUTPUT_ENABLE=0`을
 유지합니다. 실제 NVS 기록·펌웨어 업로드·모터 구동 시험은 수행하지 않았습니다.
+
+
+## 2026-12-07 GUI 통합 — RAW / POSITION / 단일 관절
+
+기준: GitHub main `264fb7e`. 이번 변경은 gui/에만 적용하며 펌웨어는 수정하지 않습니다.
+
+### RAW 입력
+
+정수 T를 포함한 단일 JSON object(512 bytes 이하)를 허용합니다. 중복 키,
+비유한 숫자, 여러 줄 명령은 거부합니다. 기존 읽기 조회는 즉시 전송하며,
+나머지 RAW 명령은 기본 No인 확인창을 거칩니다. GUI가 명령 번호/목표/토크를
+허가하는 것은 아니며 펌웨어가 최종 판단합니다. RAW 확인 중에는 새 자동 조회와
+Manual/POSITION/Register 작업 시작을 막고 승인 직전에도 점유 상태를 재검사합니다.
+진행 중인 Manual/POSITION 작업과 RAW 쓰기를 섞지 않습니다. RAW ACK 이후의
+POSITION UNKNOWN은 다음 RAW 요청을 막지 않지만, 전용 제어에는 별도 Refresh가
+필요합니다. RAW 쓰기는 PARK 성공 이력과 T211/POSITION 캐시를 무효화합니다.
+확인창은 연결 해제 시 취소합니다. RAW 응답은 콘솔 결과/로그에 표시하며 실제
+동작 완료로 해석하지 않습니다.
+
+Worker는 읽기, 승인된 Manual/POSITION, 명시적 RawRequest를 구분합니다.
+T233 Register Read는 기존 진단 응답 경로를 사용합니다. 한 UART 요청만 처리하고
+Timeout/손상된 ACK에서는 세션을 종료하며 자동 재전송하지 않습니다. 미리 수신된
+데이터를 먼저 처리하며 다른 T 응답은 RAW ACK로 사용하지 않습니다. 일반 T 없는
+ACK는 정확한 ok/status 형식만 허용합니다. T240/T241은 QUERY와 설정/STOP ACK를
+구분합니다. request_id가 없는 프로토콜에서는 **새 요청 이후 도착한 동일 형식의
+과거 ACK를 완전히 구별할 수 없습니다**. 감지 가능한 중복/지연 ACK는 연결을
+종료하고, ACK만으로 완료를 판정하지 않습니다. 알려지지 않은 RAW 명령이 다른
+응답 형식을 사용하거나 응답하지 않으면 상관관계 불명/Timeout으로 종료될 수 있습니다.
+
+### 속도 / MOVE / STOP / Resume
+
+1. Refresh로 T211/T240/T241 상태를 확인합니다.
+2. 속도는 DISARMED에서 10~300 counts/s 범위로 설정합니다. 표시값은 응답 기준입니다.
+3. MOVE는 관절 degree 입력 후 승인 전후 재조회를 거쳐 T102를 한 번 전송합니다.
+4. RUNNING에서 T241 감속 STOP을 요청하면 STOP_REQUESTED/STOPPING/SETTLING을
+   관찰하고 STOPPED_HOLD를 확인합니다. Torque OFF나 E-Stop 완료가 아닙니다.
+5. **다른 목표**를 입력하고 Resume을 누릅니다. 이전 목표를 자동 재전송하지 않고
+   새 T102의 사전검사/승인/재검사 경로를 사용합니다. GUI가 알고 있는 중단 목표와
+   같은 raw 목표는 차단합니다. GUI가 이전 목표를 모르면 펌웨어 검사가 최종 판단합니다.
+   새 RUNNING 관측 없이 즉시 완료 응답만 오면 UNKNOWN 정책을 유지합니다.
+
+### T221 기준 단일 관절 변경
+
+Position Move에서 `base만 변경` 등 선택 모드를 고르면 선택 관절 입력만 목표로
+사용하고 나머지 관절은 최신 T221로 구성합니다. 구성된 전체 입력을 승인 전에
+표시합니다. T221 수신 경과 + oldest_age는 500ms 이내여야 하며 raw 속도는
+각각 ±50 이내여야 합니다. 승인 전후 T221을 추가 조회하고 송신 직전에도 검사합니다.
+유지할 관절의 목표가 최신 실측에서 2 counts 넘게 벗어나면 자동 보정 없이 취소합니다.
+Shoulder는 ID12 기준의 한 관절로 변환되며 목표 ID12+ID13은 4094입니다.
+예: 1695/2397에서 Base만 변경하면 Shoulder 목표는 1695/2399이며, 이 2-count
+차이를 명시적으로 제한합니다. 시작 결합 오차 10 counts 초과도 거부합니다.
+Shoulder 자체를 변경할 때의 경로·방향·최소 이동량 판정은 펌웨어에 맡기며,
+GUI가 목표를 변경하여 검사를 우회하지 않습니다. 이 기능은 실측 그대로의
+7개 독립 raw HOLD가 아니며 실제 움직임/기구 안전을 보증하지 않습니다.
+
+검증: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests`,
+`tests/position_move_gui_smoke.py`, `tests/raw_gui_smoke.py` 및 기존 offscreen
+smoke를 실행합니다. 실제 UART/모터 시험은 수행하지 않았습니다.
+
+
+### T233 전체 서보 조회 및 저장
+
+Register Diagnostics에서 최신 T211 상태를 확인한 뒤 **Read All (ID11–17)**을 누릅니다.
+개별 Register Read도 그대로 사용할 수 있습니다. DISARMED(토크 OFF 검증), ARMED,
+ERROR에서만 시작하며 각 ID마다 새 T211을 확인합니다. 단일 Worker에서 상태/제어 요청을
+우선하고 T233은 T232 다운로드보다 먼저 처리합니다.
+
+ID/request_seq/측정 시각이 일치하는 inactive 종료 응답 이후 다음 ID로 진행합니다.
+active BUSY는 진행 상태입니다. 종료 BUSY 또는 접수 BUSY는 1초 대기 후 최대 2회
+재시도하고 모든 시도 원본을 보존합니다. FAILED 등 확정 실패는 다음 ID로 진행합니다.
+10초 조회 Timeout, 응답 불일치, 연결 해제는 완료 여부가 불확실하므로 전체 조회를
+중단합니다. Cancel은 추가 요청만 중단하며 이미 펌웨어에 전달된 READ를 취소하지 않습니다.
+
+표에는 ID별 결과와 Offset raw/부호 해석값, EEPROM Lock, Present/Goal/Torque가 표시됩니다.
+Encoding은 개별 결과 설명에 표시되며 미지원 이전 펌웨어 필드는 NOT_READ/N/A입니다.
+Save JSON은 `t233_YYYYMMDD_HHMMSS.json`을 제안하고 Copy All은 동일 JSON을 복사합니다.
+`results`는 ID별 마지막 결과, `attempts`는 실패/재시도를 포함한 모든 응답 원본과
+수신 시각, `unqueried_ids`는 미조회 ID입니다. Timeout/취소처럼 응답이 없으면
+`response: null`로 기록하며 펌웨어 응답을 만들어내지 않습니다. 새 Read All은 새 수집을
+시작하므로 이전 수집은 먼저 저장하세요. 진단 결과는 조회 당시 값이며 현재 상태를 보장하지 않습니다.

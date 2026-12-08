@@ -3,7 +3,7 @@ import math
 from app.joint_mapper import to_joint_angles
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QFormLayout, QLabel, QLineEdit,
-    QPushButton, QSpinBox, QMessageBox)
+    QPushButton, QSpinBox, QMessageBox, QComboBox)
 from app.position_move import NAMES, PositionController
 
 
@@ -23,6 +23,13 @@ class PositionPanel(QWidget):
             field=QLineEdit(value); field.setToolTip(limit+' degree; firmware raw/float32 경계 추가 검사')
             self.inputs[name]=field; form.addRow(name.title()+' (deg)',field)
         layout.addLayout(form)
+        self.single_joint = QComboBox()
+        self.single_joint.addItem('전체 관절 입력 사용', None)
+        for index, name in enumerate(NAMES):
+            self.single_joint.addItem(f'{name}만 변경 — 나머지는 최신 T221 유지', index)
+        layout.addWidget(self.single_joint)
+        hint = QLabel('단일 관절 모드: 선택 관절 입력만 사용합니다. 나머지는 T221에서 구성하고 승인 후 재검사합니다. Shoulder 잔류 오차를 강제로 보정하지 않습니다.')
+        hint.setWordWrap(True); layout.addWidget(hint)
         self.feedback = QLabel('T221: 미수신'); self.feedback.setWordWrap(True); layout.addWidget(self.feedback)
         self.buttons = {}
         for name,label in (('load','현재 T221 관절값 불러오기'),('refresh','Refresh Speed / Reconcile T211 + T240 + T241'),

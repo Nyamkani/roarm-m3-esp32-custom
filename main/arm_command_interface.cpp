@@ -200,6 +200,9 @@ if (t == 210.0)
         result = CommandResult::MOTOR_UNAVAILABLE;
         break;
     #else
+#if MOTOR_HARDWARE_CALIBRATION_TEST_ENABLE
+        if (motor_.IsHardwareCalibrationBlocked()) { result = CommandResult::MOTOR_UNAVAILABLE; break; }
+#endif
         if (motor_.IsRegisterDiagnosticsBusy() ||
             motor_.GetState() != MotorInterfaceState::DISARMED
 #if MOTOR_CONTROL_MODE != MOTOR_CONTROL_POSITION

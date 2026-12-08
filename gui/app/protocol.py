@@ -76,6 +76,23 @@ def encode_command(text: str, *, register_access: bool = False,
     return command, (json.dumps(data, separators=(",", ":")) + "\n").encode()
 
 
+def is_read_query(text: str) -> bool:
+    """Strict schema classification, never a permissive field-subset heuristic."""
+    try:
+        command, wire = encode_command(text, register_access=True)
+    except ValueError:
+        return False
+    return command != 233 or 'id' not in load_json(wire.decode())
+
+
+@dataclass(frozen=True)
+class RawRequest:
+    text: str
+
+    def encode(self) -> tuple[int, bytes]:
+        return encode_command(self.text, allow_write=True)
+
+
 @dataclass(frozen=True)
 class LineEvent:
     kind: str

@@ -1,7 +1,9 @@
 #pragma once
+#include "error_diagnostic.h"
 
 #include "position_settlement.h"
 #include "park_shoulder_path.h"
+#include "park_stall_compensation.h"
 #include "position_move.h"
 #include "position_stop.h"
 
@@ -20,6 +22,7 @@
 #include "shared_snapshot.h"
 #include "st3215_parameter_fsm.h"
 #include "st3215_register_diagnostics.h"
+#include "hardware_calibration_test.h"
 #include "pid.h"
 #include "joint_mapper.h"
 #include "calibration_store.h"
@@ -213,6 +216,11 @@ public:
         return result;
     }
     bool IsRegisterDiagnosticsBusy() const { return register_diagnostic_busy_.load(); }
+    bool IsHardwareCalibrationBlocked() const { return hardware_calibration::MaintenanceImage; }
+    const char* RequestHardwareCalibration(uint8_t id, bool approved, uint32_t& sequence);
+    hardware_calibration::Snapshot GetHardwareCalibration() {
+        hardware_calibration::Snapshot result{}; hardware_calibration_snapshot_.ReadData(result); return result;
+    }
     ST3215* GetMotor(size_t index);
     void RequestServoOn();
     void RequestServoOff();
@@ -311,6 +319,9 @@ public:
     // No UART request, command publication, calibration or EEPROM write.
     bool GetRawEncoderSnapshot(MotorFeedbackFrame& out, int64_t& oldest_age_us);
 
+    ErrorDiagnostic GetErrorDiagnostic() {
+        ErrorDiagnostic result{}; error_diagnostic_.ReadData(result); return result;
+    }
     MotorOperationSnapshot GetOperationSnapshot() const {
         const uint16_t packed = operation_snapshot_.load();
         return {static_cast<MotorOperation>(packed & 0xffu),
@@ -433,6 +444,13 @@ private:
     static constexpr int64_t
         CONTROL_PERIOD_US = 10000;
 
+    bool ProcessHardwareCalibration();
+    std::atomic<bool> hardware_calibration_busy_{false};
+    std::atomic<uint8_t> hardware_calibration_request_{0};
+    std::atomic<bool> hardware_calibration_consumed_{false};
+    uint32_t hardware_calibration_sequence_ = 0;
+    hardware_calibration::Trial hardware_calibration_trial_{};
+    SharedSnapshot<hardware_calibration::Snapshot> hardware_calibration_snapshot_{};
     void ProcessInterfaceFSM();
     void ProcessCommunicationFSM();
     void ProcessControlCycle();
@@ -509,6 +527,9 @@ private:
     bool park_goal_busy_ = false;
     uint8_t park_torque_verified_ = 0;
     bool park_seed_pending_ = false;
+    // History survives Observer reset; current stability is always re-observed.
+    uint8_t park_completed_stages_ = 0;
+    bool park_first_tx_logged_ = false;
     park_shoulder::Path park_shoulder_path_;
     int64_t park_last_goal_us_ = 0;
     static constexpr int64_t PARK_GOAL_PERIOD_US = 10000;
@@ -517,18 +538,21 @@ private:
     int64_t park_preflight_deadline_us_ = 0;
     int64_t park_start_us_ = 0;
     uint8_t park_stable_count_ = 0;
-    uint8_t park_stage_ = 0; // base/shoulder -> wrist -> roll -> gripper -> elbow
+    uint8_t park_stage_ = 0; // base/shoulder -> elbow intermediate -> wrist -> roll -> gripper -> elbow final
     static constexpr int64_t PARK_TIMEOUT_US = 15000000;
     // Experimental shared HOME/PARK ramp increment; period remains 10 ms.
     static constexpr int32_t HOME_PARK_STEP_COUNTS = 5;
-    // Elbow (ID14) parking clearance: 3039 - 15 counts, to reduce
-    // gripper contact when torque is released. Validate on hardware.
-    static constexpr int16_t PARK_ELBOW_OFFSET = -15;
+    // ID14 final PARK goal is independent of its intermediate clearance target.
+    static constexpr int16_t PARK_ELBOW_FINAL = 3030;
     static constexpr int16_t PARK_GOALS[MOTOR_COUNT] =
-        {2047, 1023, 3071, static_cast<int16_t>(3039 + PARK_ELBOW_OFFSET),
+        {2047, 1023, 3071, PARK_ELBOW_FINAL,
          2047, 2047, 2047};
     bool PollArmPositionChecks();
     bool PollParkShoulder(bool enabled);
+    static constexpr int16_t PARK_ELBOW_INTERMEDIATE = 3055; // requested Stage-1 clearance target
+    int16_t ParkStageGoal(size_t index) const;
+    bool UpdateParkStallCompensation(int64_t now_us);
+    park_stall::Compensation park_stall_;
     bool IsParkStageServo(size_t index) const;
     bool IsHomeStageServo(size_t index) const;
     // ID14 pre-shoulder clearance move is NOT enabled: no mechanically
@@ -632,6 +656,11 @@ private:
 
     void HandleCommunicationFailure();
     void EnterError();
+    void CaptureErrorContext(const char* reason, esp_err_t uart_error = ESP_OK);
+    ErrorDiagnostic pending_error_{};
+    SharedSnapshot<ErrorDiagnostic> error_diagnostic_{};
+    bool rx_cleanup_only_ = false;
+
     void CommRxRecovery();
 
 public:

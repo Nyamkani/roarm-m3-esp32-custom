@@ -130,3 +130,12 @@ The operator observed T102 physical Base rotation, T241 stopping it mid-motion (
 A prior absolute-angle command using outdated Shoulder positions failed with `INVALID_START_OR_PATH`. T102 target generation must use fresh measured joint positions; a small measured Shoulder correction is allowed within ±2 counts **per servo** under the current bounded admission rules.
 
 Prior validation entries above describe historical host-only or earlier software configurations; use this section for the specific observed v0.2.4 physical sequence.
+
+
+### T242 — Hardware Calibration 유지보수 시험 (기본 비활성)
+
+`{"T":242,"id":14,"approve":true}`: 단일 ID 명시적 시험 접수.
+`{"T":242}`: 진행/전후 Snapshot 조회. ID12/13, Broadcast, 자동 반복은 차단.
+기본 TEST_DISABLED이며 `MOTOR_HARDWARE_CALIBRATION_TEST_ENABLE=1` 시험 이미지에서는
+일반 ARM/HOME/PARK/MOVE를 부팅부터 차단한다. POST_VERIFIED도 기존 2047 좌표계 정합이나
+Calibration Valid를 의미하지 않는다. [시험 절차와 오류 의미](HARDWARE_CALIBRATION_TEST.md) 참조.

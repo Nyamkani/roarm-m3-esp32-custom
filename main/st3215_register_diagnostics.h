@@ -103,9 +103,18 @@ inline bool Format(const Snapshot& s, char* out, size_t capacity) {
         add("%s\"%s\":",i ? ",":"",REGISTERS[i].name);
         if(s.values[i].valid) add("%u",unsigned(s.values[i].raw)); else add("null");
     }
-    add(",\"velocity_limit\":null},\"sampled_us\":{");
+    const auto& raw_offset = s.values[POSITION_OFFSET_INDEX];
+    const auto offset = DecodePositionOffset(raw_offset.raw);
+    add(",\"position_offset\":");
+    if (raw_offset.valid && offset.valid) add("%d", offset.value); else add("null");
+    add(",\"velocity_limit\":null},\"position_offset_encoding\":\"%s\",\"sampled_us\":{",
+        raw_offset.valid ? offset.encoding : "NOT_READ");
     for(size_t i=0;i<REGISTER_COUNT;++i) add("%s\"%s\":%lld",i?",":"",REGISTERS[i].name,(long long)s.values[i].sampled_us);
+    add(",\"position_offset\":%lld", (long long)raw_offset.sampled_us);
     add("},\"errors\":{\"velocity_limit\":\"UNSUPPORTED\"");
+    if (!raw_offset.valid || !offset.valid)
+        add(",\"position_offset\":\"%s\"", !raw_offset.valid ?
+            (raw_offset.attempted ? ErrorName(raw_offset.error) : "NOT_READ") : "INVALID_ENCODING");
     for(size_t i=0;i<REGISTER_COUNT;++i) if(!s.values[i].valid)
         add(",\"%s\":\"%s\"",REGISTERS[i].name,s.values[i].attempted ? ErrorName(s.values[i].error) : "NOT_READ");
     add("}}");

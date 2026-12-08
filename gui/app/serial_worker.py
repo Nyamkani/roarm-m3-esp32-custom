@@ -7,7 +7,7 @@ from typing import Callable
 import serial
 from serial.tools import list_ports
 from PySide6.QtCore import QThread, Signal
-from app.protocol import LineDecoder, RequestGate, encode_command, validate_response
+from app.protocol import LineDecoder, RequestGate, encode_command, validate_response, RawRequest
 from app.manual_control import ApprovedAction, parse_ack
 from app.position_move import PositionRequest
 
@@ -41,7 +41,7 @@ class SerialWorker(QThread):
         self.port, self.baudrate = port, baudrate
         self.serial_factory = serial_factory
         self.gate = RequestGate(timeout)
-        self.commands: queue.Queue[str | ApprovedAction | PositionRequest] = queue.Queue(maxsize=1)
+        self.commands: queue.Queue[str | ApprovedAction | PositionRequest | RawRequest] = queue.Queue(maxsize=1)
         self.stopping = threading.Event()
         self.accepting = threading.Event()
 
@@ -51,6 +51,15 @@ class SerialWorker(QThread):
             return False
         try:
             self.commands.put_nowait(text)
+            return True
+        except queue.Full:
+            return False
+
+    def submit_raw(self, text: str) -> bool:
+        if type(text) is not str or not self.accepting.is_set() or self.stopping.is_set():
+            return False
+        try:
+            self.commands.put_nowait(RawRequest(text))
             return True
         except queue.Full:
             return False
@@ -84,6 +93,8 @@ class SerialWorker(QThread):
         decoder = LineDecoder()
         awaiting_action = False
         raw_pending = False
+        raw_payload: dict = {}
+        partial_since = None
         position_pending: PositionRequest | None = None
         requested_sequence = 0
         requested_type = 'detailed'
@@ -98,14 +109,18 @@ class SerialWorker(QThread):
             self.connection.emit(True, f"Connected: {self.port} @ {self.baudrate}")
             # No automatic commands, reset toggles, or input flush on opening.
             while not self.stopping.is_set():
-                if self.gate.pending is None:
+                if self.gate.pending is None and not port.in_waiting and not decoder.buffer:
                     try:
                         text = self.commands.get_nowait()
                     except queue.Empty:
                         pass
                     else:
                         try:
-                            if type(text) in (ApprovedAction, PositionRequest):
+                            raw_pending = type(text) is RawRequest
+                            if raw_pending:
+                                command, wire = text.encode()
+                                raw_payload = json.loads(wire)
+                            elif type(text) in (ApprovedAction, PositionRequest):
                                 if text in used_actions:
                                     raise ValueError("Duplicate action authorization")
                                 command, wire = text.encode(time.monotonic())
@@ -113,15 +128,15 @@ class SerialWorker(QThread):
                                 if type(text) is ApprovedAction or text.kind in ("move", "speed", "stop"):
                                     used_actions.add(text)
                             else:
-                                command, wire = encode_command(text, register_access=True, allow_write=True)
+                                command, wire = encode_command(text, register_access=True)
                                 query = json.loads(wire)
-                                raw_pending = not (command in (211,219,220,221,222,229,230,232) and set(query).issubset({'T','seq','run','record_type'})) and not (command == 233 and 'id' not in query) and not (command in (240,241) and len(query) == 1)
                                 requested_sequence = query.get('seq', 0)
                                 requested_type = query.get('record_type', 'detailed')
                                 requested_run = query.get('run', 0)
                         except ValueError as exc:
                             if type(text) in (ApprovedAction, PositionRequest):
                                 raise  # No silent action retry after failed authorization.
+                            raw_pending = False
                             self.event.emit("ERROR", str(exc))
                             self.result.emit(f"전송 차단: {exc}")
                             self.idle.emit()
@@ -142,6 +157,12 @@ class SerialWorker(QThread):
                                 self.action_written.emit(text.name if type(text) is ApprovedAction else "POSITION_MOVE", time.monotonic())
                             self.event.emit("TX", wire.decode().strip())
                             self.result.emit(f"T{command} 전송 완료 / 응답 대기")
+                if decoder.buffer and self.gate.pending is None:
+                    if partial_since is None: partial_since = time.monotonic()
+                    elif time.monotonic()-partial_since >= self.gate.timeout:
+                        raise TimeoutError('Incomplete unsolicited RX; command correlation unknown')
+                else:
+                    partial_since = None
                 expired = self.gate.expired(time.monotonic())
                 if expired is not None:
                     raise TimeoutError(f"T{expired} response timeout; 연결 종료, 자동 조회 OFF")
@@ -168,7 +189,18 @@ class SerialWorker(QThread):
                         continue
                     if raw_pending:
                         expected = self.gate.pending
-                        if data.get('T') == expected or ('T' not in data and type(data.get('ok')) is bool):
+                        matched = type(data.get('T')) is int and data['T'] == expected
+                        if 'T' not in data:
+                            # Generic firmware ACK is untagged; exact schema only.
+                            # Tagged-only commands must never consume a generic ACK.
+                            if expected in (233, 240, 241, 231, 223, 225, 226, 228):
+                                raise ValueError('Untagged ACK for tagged RAW request; correlation unknown')
+                            parse_ack(data, 102)
+                            matched = True
+                        if matched:
+                            if expected in (240, 241):
+                                kind = 'speed' if expected == 240 and 'max_speed' in raw_payload else 'stop' if expected == 241 and 'cmd' in raw_payload else 'query'+str(expected)
+                                PositionRequest(kind, time.monotonic()+1).validate_reply(data)
                             raw_pending = False
                             self.gate.pending = None
                             self.result.emit(f"T{expected} RAW ACK: {data} — 실제 동작 완료 아님")
@@ -185,6 +217,8 @@ class SerialWorker(QThread):
                             raise ValueError("T 없는 펌웨어 오류: 요청 상관관계 불명, 연결 종료")
                         continue  # accepted is never a completion/status update
                     if position_pending is not None:
+                        if data.get("T") != self.gate.pending:
+                            continue
                         position_pending.validate_reply(data)
                     try:
                         validate_response(data)

@@ -11,6 +11,7 @@ assert 'PollParkShoulder' not in body and 'SetTorqueEnable' not in body and 'Set
 constants='\n'.join(re.search(r'static constexpr [^;]*\b'+n+r'\b[^;]*;',h).group() for n in ('PARK_TIMEOUT_US','HOME_PARK_STEP_COUNTS','PARK_SHOULDER_COUPLING_TOLERANCE'))
 code=r'''
 #include "position_settlement.h"
+#include "park_stall_compensation.h"
 #include "park_shoulder_path.h"
 #include <cassert>
 #include <cstdint>
@@ -22,6 +23,7 @@ code=r'''
 #define MOTOR_TORQUE_WRITE_ENABLE 1
 #define MOTOR_POSITION_OUTPUT_ENABLE 1
 #define MOTOR_VENDOR_SHOULDER_PARK_ENABLE 1
+#define ESP_LOGI(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 constexpr int ESP_OK=0;
@@ -36,10 +38,11 @@ struct ST3215ParameterFSM {
 enum class MotorInterfaceState{DISARMING,ERROR};
 enum class MotorCommState{IDLE,OTHER};
 namespace tracking {enum class Reason{TIMEOUT,NONE};}
-struct MotorFeedbackFrame {struct Motor {int position=2047,velocity=0,target_position=0;} motors[7];};
+struct MotorFeedbackFrame {struct Motor {int position=2047,velocity=0,target_position=0;int64_t timestamp_us=0;} motors[7];};
 struct MotorInterface {
+    park_stall::Compensation park_stall_;
  park_shoulder::Path park_shoulder_path_;
- static constexpr int PARK_GOALS[7]={2047,1023,3071,3024,2047,2047,2047};
+ static constexpr int PARK_GOALS[7]={2047,1023,3071,3030,2047,2047,2047};
  CONSTANTS
  static constexpr size_t MOTOR_COUNT=7;
  enum class ParkPhase{PREPARE,MOVE};
@@ -49,6 +52,7 @@ struct MotorInterface {
  ST3215ParameterFSM parameter_fsm_;
  bool park_stop_pending_=false,output_inhibit_=true,park_busy_=false,park_goal_busy_=false;
  bool park_command_initialized_=false,park_seed_pending_=false,position_settled_=false,error=false;
+ uint8_t park_completed_stages_=0;
  int park_torque_verified_=0,park_stable_count_=0,park_stage_=0;
  int64_t park_last_goal_us_=0,now_us=1000;
  int64_t park_start_us_=0,park_preflight_deadline_us_=0,last_comm_cycle_us_=0;
@@ -110,7 +114,7 @@ int main(){
  MotorInterface moving;moving.input.motors[1].velocity=51;for(int i=0;i<3;++i)moving.StateParking();assert(moving.error);
  MotorInterface waiting;waiting.preflight=MotorInterface::PreflightResult::WAITING;for(int i=0;i<3;++i)waiting.StateParking();assert(!waiting.park_command_initialized_&&!waiting.error);
  MotorInterface done;done.park_phase_=MotorInterface::ParkPhase::MOVE;
- for(int i=0;i<5;++i){done.position_settled_=true;done.StateParking();}
+ for(int i=0;i<6;++i){done.position_settled_=true;done.StateParking();}
  assert(done.state_==MotorInterfaceState::DISARMING && done.parameter_fsm_.reads.empty());
 }
 '''

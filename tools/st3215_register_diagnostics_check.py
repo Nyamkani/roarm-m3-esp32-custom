@@ -56,6 +56,7 @@ struct MotorInterface {
     MotorCommState comm_state_=MotorCommState::IDLE;
     bool torque_off_verified_=true,arm_preview_pending_=false;
     std::atomic<ServoRequest> servo_request_{ServoRequest::NONE};
+    std::atomic<bool> hardware_calibration_busy_{false};
     std::atomic<bool> register_diagnostic_busy_{false};
     std::atomic<uint8_t> register_diagnostic_request_{0};
     uint32_t register_diagnostic_sequence_=0;
@@ -73,6 +74,9 @@ struct MotorInterface {
     static constexpr int64_t RX_RECOVERY_US=2000;
     uart_port_t uart_num_=UART_NUM_1;
     void ResetReceive() { ++recovery_calls; }
+    int current_motor_index_=0;
+    bool rx_cleanup_only_=false;
+    void CaptureErrorContext(const char*,esp_err_t){}
     void EnterError() {state_=MotorInterfaceState::ERROR;comm_state_=MotorCommState::IDLE;}
     void HandleCommunicationFailure() {assert(state_==MotorInterfaceState::ERROR);}
     void CommRxRecovery() RECOVERY_BODY
@@ -133,7 +137,7 @@ void test_motor_adapter() {
         assert(parameter.RequestRegisterDiagnostics(13,seq)==Status::ACCEPTED);
         assert(!parameter.ProcessRegisterDiagnostics());
         assert(parameter.GetRegisterDiagnostics().status==Status::BUSY && packets.size()==before);
-        for(uint8_t id:{12,13}) {
+        for(uint8_t id:{11,12,13,14,15,16,17}) {
             MotorInterface m; m.state_=state;
             m.torque_off_verified_=(state==MotorInterfaceState::DISARMED);
             assert(m.RequestRegisterDiagnostics(id,seq)==Status::ACCEPTED);
@@ -202,8 +206,45 @@ void test_motor_adapter() {
     assert complete['values']['goal_position']==2927 and complete['values']['position_p']==32
     assert complete['values']['velocity_limit'] is None and complete['errors']['velocity_limit']=='UNSUPPORTED'
     assert all(t>0 for t in complete['sampled_us'].values())
+    assert complete['values']['position_offset_raw']==2083
+    assert complete['values']['position_offset']==-35 and complete['values']['eeprom_lock']==1
+    assert complete['position_offset_encoding']=='STANDARD'
+    assert complete['sampled_us']['position_offset']==complete['sampled_us']['position_offset_raw']
+    # Existing GUI validator accepts additive signed fields; its table is fixed.
+    import sys
+    sys.dont_write_bytecode=True
+    sys.path.insert(0,str(root/'gui'))
+    from app.register_diagnostics import validate_registers
+    assert validate_registers(complete)==complete
+    assert failed['values']['position_offset'] is None
+    assert failed['errors']['position_offset']=='NOT_READ'
     assert failed['status']=='FAILED' and not failed['ok'] and failed['errors']['operating_mode']=='TIMEOUT'
     assert ack['status']=='ACCEPTED' and snapshot['status']=='COMPLETE' and ack['request_seq']==snapshot['request_seq']
     assert len(invalid)==6 and all(r['status']=='INVALID_REQUEST' for r in invalid)
+    private_test=d/'write_denial.cpp'
+    private_test.write_text(r"""
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#define private public
+#include "st3215_parameter_fsm.h"
+#undef private
+#include <cassert>
+int main(){
+ ST3215ParameterFSM f;
+ uint8_t data[2]={128,0};
+ for(auto storage:{ST3215ParameterFSM::Storage::RAM,ST3215ParameterFSM::Storage::EEPROM}) {
+  for(unsigned size:{1,2}) for(unsigned address:{31,32,55})
+   assert(f.Begin(14,static_cast<ST3215ParameterFSM::Register>(address),data,size,storage)==ESP_ERR_NOT_SUPPORTED);
+ }
+ assert(f.Begin(14,ST3215ParameterFSM::Register::TORQUE_ENABLE,data,1,ST3215ParameterFSM::Storage::RAM)==ESP_ERR_INVALID_ARG);
+}
+""")
+    # Reuse the existing mock UART/clock translation unit, renaming only its main.
+    common=['g++','-std=c++17','-O2','-I'+str(d),'-I'+str(root/'main'),'-I'+str(cjson)]
+    subprocess.run(common+['-Dmain=diagnostic_test_main','-Wno-return-type','-c',str(root/'main/test_st3215_register_diagnostics.cpp'),'-o',str(d/'mock.o')],check=True)
+    subprocess.run(common+[str(private_test),str(root/'main/st3215.cpp'),str(root/'main/st3215_parameter_fsm.cpp'),str(d/'mock.o'),str(d/'cJSON.o'),'-o',str(d/'denial')],check=True)
+    subprocess.run([str(d/'denial')],check=True)
     print(result.stderr.strip())
     print('PASS: production T233 JSON schema/strict fields, admission, state/torque gates, busy, control collision, recovery')

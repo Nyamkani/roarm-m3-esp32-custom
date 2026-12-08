@@ -176,6 +176,39 @@ void HandleJsonLine(const char* json) {
         return;
     }
 
+    // T242: explicitly approved maintenance-only single-servo hardware calibration.
+    if (cJSON_IsObject(root) && cJSON_IsNumber(type) && type->valuedouble == 242.0) {
+        const auto* id = cJSON_GetObjectItemCaseSensitive(root, "id");
+        const auto* approve = cJSON_GetObjectItemCaseSensitive(root, "approve");
+        bool valid = true; unsigned fields = 0;
+        for (auto* field = root->child; field; field = field->next) {
+            ++fields;
+            if (!field->string || (std::strcmp(field->string,"T") && std::strcmp(field->string,"id") &&
+                                  std::strcmp(field->string,"approve"))) valid = false;
+        }
+        const bool submit = id != nullptr;
+        valid = valid && fields == (submit ? 3u : 1u) &&
+            (!submit || (cJSON_IsNumber(id) && std::isfinite(id->valuedouble) &&
+                id->valuedouble >= 11 && id->valuedouble <= 17 && std::floor(id->valuedouble) == id->valuedouble &&
+                cJSON_IsTrue(approve)));
+        const uint8_t servo = valid && submit ? static_cast<uint8_t>(id->valuedouble) : 0;
+        cJSON_Delete(root);
+        if (!valid) { std::puts("{\"T\":242,\"status\":\"INVALID_REQUEST\"}"); return; }
+        if (submit) {
+            uint32_t sequence = 0;
+            const char* status = motor_interface.RequestHardwareCalibration(servo, true, sequence);
+            std::printf("{\"T\":242,\"id\":%u,\"request_seq\":%lu,\"status\":\"%s\",\"timestamp_us\":%lld}\n",
+                unsigned(servo), (unsigned long)sequence, status, (long long)esp_timer_get_time());
+        } else {
+            const auto snapshot = motor_interface.GetHardwareCalibration();
+            // CommandTask is the sole formatter; keep the 4 KiB JSON off its 6 KiB stack.
+            static char output[hardware_calibration::JSON_CAPACITY];
+            if (hardware_calibration::Format(snapshot, output, sizeof(output))) std::puts(output);
+            else std::puts("{\"T\":242,\"status\":\"FORMAT_ERROR\"}");
+        }
+        return;
+    }
+
     // T233: submit a read-only mailbox request, or retrieve its memory snapshot.
     if (cJSON_IsObject(root) && cJSON_IsNumber(type) && type->valuedouble == 233.0) {
         const cJSON* id = cJSON_GetObjectItemCaseSensitive(root, "id");
@@ -261,6 +294,8 @@ void HandleJsonLine(const char* json) {
         const bool feedback_valid =
             motor_interface.GetJointFeedback(feedback);
 
+        char error_json[512];
+        FormatErrorDiagnostic(motor_interface.GetErrorDiagnostic(),error_json,sizeof(error_json));
         std::printf(
             "{\"T\":211,"
             "\"state\":\"%s\","
@@ -282,7 +317,7 @@ void HandleJsonLine(const char* json) {
             "\"application_ready\":%s,\"application_ready_reason\":\"%s\","
             "\"move_allowed\":%s,"
             "\"vendor_park_enabled\":%s,"
-            "\"control_mode\":\"%s\"}\n",
+            "\"control_mode\":\"%s\",\"error_diagnostic\":%s}\n",
             MotorStateToString(state),
             motion_state,
             OperationToString(operation.operation),
@@ -303,7 +338,7 @@ void HandleJsonLine(const char* json) {
             ready_reason,
             app_ready ? "true" : "false",
             MOTOR_VENDOR_SHOULDER_PARK_ENABLE ? "true" : "false",
-            MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION ? "POSITION" : "PWM"
+            MOTOR_CONTROL_MODE == MOTOR_CONTROL_POSITION ? "POSITION" : "PWM", error_json
         );
 
         return;

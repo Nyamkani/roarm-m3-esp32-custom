@@ -270,3 +270,39 @@ ARMED에서 진단 READ가 주기 지터/feedback freshness에 미치는 영향�
   개별 frame은 호출 경로 전체 또는 실기 stack high-water를 보장하지 않습니다.
 - 실기 ID12/13 값, ARMED 제어 지터, ERROR 실제 하드웨어 통신 및 stack high-water:
   **NOT TESTED**. 업로드/모터 구동/commit/push 없음.
+
+
+## Position Offset / EEPROM Lock read-only extension
+
+T233 keeps the single-ID request and snapshot protocol. Two READs are appended:
+31..32 (2 bytes, little-endian) -> `values.position_offset_raw`, and 55 (1 byte)
+-> `values.eeprom_lock`. No WRITE, unlock/relock, or calibration command is added.
+ID11..17 and existing DISARMED/ARMED/ERROR admission remain unchanged.
+
+`values.position_offset` is derived from the *same* raw sample and timestamp.
+The official [ST memory table](https://docs.waveshare.com/Memory_Map_Explanation/ST_Servo_Memory_Map_Explanation)
+defines raw 0..2047 -> 0..2047, 2048..4095 -> 0..-2047,
+4096..6143 -> 2048..4095, 6144..8191 -> -2048..-4095.
+This is not Present Position/Speed signed encoding. `position_offset_encoding`
+is STANDARD, EXTENDED_UNVERIFIED (raw 4096..8191), INVALID_ENCODING (>8191),
+or NOT_READ. EXTENDED_UNVERIFIED decodes the documented representation without
+claiming support on the installed servo firmware. Raw bits are always retained.
+Invalid encoding yields decoded null plus errors.position_offset=INVALID_ENCODING;
+COMPLETE/ok refers to successful register reads, not semantic calibration validity.
+Read failures yield null, existing TIMEOUT/INVALID_RESPONSE/IO_ERROR codes,
+and stop the entire batch. Unattempted fields use NOT_READ. The derived timestamp
+and read error mirror position_offset_raw. No missing value is replaced with zero.
+Lock is unmodified raw data, including unexpected byte values.
+
+The existing 10ms inter-read yield and 2s batch timeout are unchanged: 22 -> 24
+reads, nominally about 22ms extra in the 1ms mocked task (actual latency depends
+on UART and scheduler load). No timeout extension or extra UART owner is added.
+3072-byte JSON capacity is checked with maximal timestamps and error maps.
+The existing GUI parser accepts additional fields, but its fixed diagnostics
+rows do not display them; inspect the raw JSON log. GUI files are unchanged.
+
+Example *synthetic* fields: position_offset_raw=2083, position_offset=-35,
+eeprom_lock=1, position_offset_encoding=STANDARD. Query one ID with
+`{"T":233,"id":14}`, then poll `{"T":233}` and correlate request_seq until a
+terminal result. Other IDs use 11..17; do not submit overlapping requests.
+No hardware query, calibration, persistence or motor test is implied by host tests.

@@ -53,6 +53,8 @@ void reset_uart() {
     memory[69]=0x23; memory[70]=0x81; // raw signed current bits retained
     memory[60]=0x34; memory[61]=0x04; // load direction bit 10 retained
     memory[62]=120; memory[65]=4;
+    memory[31]=0x23; memory[32]=0x08; // raw 2083 => -35, little-endian
+    memory[55]=1;
 }
 void finish(ST3215ParameterFSM& fsm) {
     for(int i=0;i<100 && fsm.GetResult()==ST3215ParameterFSM::Result::BUSY;++i) { fsm.Poll(); now_us+=1000; }
@@ -67,6 +69,34 @@ int main() {
     using Result=ST3215ParameterFSM::Result;
     using namespace servo_diagnostics;
     reset_uart(); ST3215ParameterFSM f; f.SetPort(UART_NUM_1);
+    assert(Allowed(31,2) && !Allowed(31,1) && !Allowed(32,1));
+    assert(Allowed(55,1) && !Allowed(55,2));
+    // Exhaustive wire domain, including reserved bits and both zero representations.
+    for(unsigned raw=0;raw<=65535;++raw) {
+        const auto d=DecodePositionOffset(raw);
+        assert(d.valid==(raw<8192));
+        if(d.valid) {
+            const int magnitude=(raw & 2047)+((raw & 4096) ? 2048:0);
+            assert(d.value==((raw & 2048) ? -magnitude:magnitude));
+            assert(std::strcmp(d.encoding,raw<4096 ? "STANDARD":"EXTENDED_UNVERIFIED")==0);
+        }
+    }
+    for(uint8_t id=11;id<=17;++id) for(uint16_t raw:{0,1,2047,2048,2049,4095,4096,6143,6144,8191,8192,65535}) {
+        memory[31]=raw&255; memory[32]=raw>>8;
+        assert(f.BeginRawRead(id,31,2)==ESP_OK);finish(f);
+        const auto v=f.GetRawReadSnapshot();assert(v.valid && v.value==raw && v.id==id);
+    }
+    for(uint8_t lock:{0,1,128,255}) {
+        memory[55]=lock;assert(f.BeginRawRead(14,55,1)==ESP_OK);finish(f);
+        assert(f.GetRawReadSnapshot().value==lock && memory[55]==lock);
+    }
+    read_only();
+    for(uint8_t address:{31,55}) for(int fault=1;fault<=6;++fault) {
+        reset_uart();corruption=fault==6 ? 0:fault;fail_tx=fault==6;
+        assert(f.BeginRawRead(14,address,address==31 ? 2:1)==ESP_OK);finish(f);
+        assert(!f.GetRawReadSnapshot().valid);read_only();
+    }
+    reset_uart();
     assert(f.BeginRawRead(14,21,1)==ESP_OK);
     assert(f.BeginRawRead(14,42,2)==ESP_ERR_INVALID_STATE);
     finish(f); auto p=f.GetRawReadSnapshot();
@@ -101,11 +131,51 @@ int main() {
     assert(complete.values[19].raw==0x434 && complete.values[20].raw==120 && complete.values[21].raw==4);
     for(const auto& v:complete.values) assert(v.valid && v.sampled_us>0 && v.sampled_us<=complete.completed_us);
     read_only(); char output[JSON_CAPACITY]; assert(Format(complete,output,sizeof(output))); std::cout<<output<<'\n';
+    assert(complete.values[POSITION_OFFSET_INDEX].raw==2083);
+    assert(complete.values[REGISTER_COUNT-1].raw==1);
+    std::cerr << "T233 mock duration_us=" << complete.completed_us-complete.requested_us << " bytes=" << std::strlen(output) << '\n';
+    // New-register timeout fails the entire batch and preserves previous successes.
+    for(uint8_t address:{31,55}) {
+        reset_uart();reader.Begin(14,7,now_us);
+        for(int i=0;i<1000 && reader.Active();++i) {
+            if(packets.size()==(address==31 ? POSITION_OFFSET_INDEX:REGISTER_COUNT-1))corruption=1;
+            reader.Poll(f,now_us,true,true,false);now_us+=1000;
+        }
+        auto failed=reader.Get();assert(failed.status==Status::FAILED);
+        char json[JSON_CAPACITY];assert(Format(failed,json,sizeof(json)));
+        auto* doc=cJSON_Parse(json);assert(doc);
+        const auto* vals=cJSON_GetObjectItem(doc,"values");
+        assert(cJSON_IsNull(cJSON_GetObjectItem(vals,address==31 ? "position_offset_raw":"eeprom_lock")));
+        const auto* errors=cJSON_GetObjectItem(doc,"errors");
+        assert(std::strcmp(cJSON_GetObjectItem(errors,address==31 ? "position_offset_raw":"eeprom_lock")->valuestring,"TIMEOUT")==0);
+        if(address==31) {
+            assert(cJSON_IsNull(cJSON_GetObjectItem(vals,"position_offset")));
+            assert(std::strcmp(cJSON_GetObjectItem(errors,"position_offset")->valuestring,"TIMEOUT")==0);
+            const auto* times=cJSON_GetObjectItem(doc,"sampled_us");
+            assert(cJSON_GetObjectItem(times,"position_offset")->valuedouble==cJSON_GetObjectItem(times,"position_offset_raw")->valuedouble);
+        }
+        cJSON_Delete(doc);read_only();
+    }
+    reset_uart();
+    for(uint16_t raw:{0,2048,4095,4096,6143,6144,8191,8192,65535}) {
+        auto s=complete;s.values[POSITION_OFFSET_INDEX].raw=raw;
+        char json[JSON_CAPACITY];assert(Format(s,json,sizeof(json)));
+        auto* doc=cJSON_Parse(json);assert(doc);
+        auto* vals=cJSON_GetObjectItem(doc,"values");
+        assert(cJSON_GetObjectItem(vals,"position_offset_raw")->valueint==raw);
+        auto* decoded=cJSON_GetObjectItem(vals,"position_offset");
+        if(raw>8191)assert(cJSON_IsNull(decoded));
+        else assert(cJSON_IsNumber(decoded) && decoded->valueint==DecodePositionOffset(raw).value);
+        cJSON_Delete(doc);
+    }
     auto widest=complete; widest.id=253; widest.sequence=UINT32_MAX;
     widest.requested_us=widest.completed_us=INT64_MAX;
     widest.status=Status::FAILED; widest.reason="CONTROL_PENDING_OR_STATE_CHANGED";
     for(auto& v:widest.values) {v.sampled_us=INT64_MAX;v.valid=false;v.attempted=true;v.error=ESP_ERR_INVALID_RESPONSE;}
     char maximum[JSON_CAPACITY]; assert(Format(widest,maximum,sizeof(maximum)));
+    std::cerr << "T233 worst error JSON bytes=" << std::strlen(maximum) << " capacity=" << JSON_CAPACITY << '\n';
+    for(auto& v:widest.values){v.valid=true;v.raw=65535;}
+    assert(Format(widest,maximum,sizeof(maximum)));
     char small[8]; assert(!Format(complete,small,sizeof(small)));
     reader.Begin(14,2,now_us); corruption=1;
     for(int i=0;i<100 && reader.Active();++i) { reader.Poll(f,now_us,true,true,false); now_us+=1000; }
